@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
-import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 
 // Vite copies files from assets/ to the root of dist/ for the Android bundle.
 const ASSET = import.meta.env.PROD ? './' : './assets/';
@@ -28,7 +27,10 @@ let scene, camera, renderer, clock;
 let playerRoot, playerMixer, runningAction, idleAction, activeAction;
 let playerVisual;
 let idleClip, runningClip;
-let npcCharacters = [];
+const exploredCells = new Set();
+const exploredWalls = new Set();
+const MAP_RANGE = 43;
+const EXPLORE_RADIUS = CELL * 3.0;
 let wallColliders = [];
 let wallSegments = [];
 let worldCells = [];
@@ -53,7 +55,7 @@ loadCharacters().then(() => {
 }).catch((error) => {
   console.error(error);
   loadingPanel.classList.add('hidden');
-  errorMessage.textContent = `No se pudo abrir Running.fbx o Idle.fbx. ${error?.message || 'Comprueba los nombres y la carpeta assets.'}`;
+  errorMessage.textContent = `No se pudo abrir T-Pose.fbx, Running.fbx o Idle.fbx. ${error?.message || 'Comprueba los nombres y la carpeta assets.'}`;
   errorPanel.classList.remove('hidden');
   // Keep the environment view available even if a model fails to load.
   loaded = true;
@@ -182,8 +184,11 @@ function createWorld() {
     (horizontal ? horizontalWalls : verticalWalls).push({ x, z });
     const halfX = horizontal ? (CELL + .16) / 2 : WALL_THICKNESS / 2;
     const halfZ = horizontal ? WALL_THICKNESS / 2 : (CELL + .16) / 2;
-    wallColliders.push({ minX: x - halfX, maxX: x + halfX, minZ: z - halfZ, maxZ: z + halfZ });
-    wallSegments.push({ x, z, halfX, halfZ });
+    wallColliders.push({
+      minX: -halfX, maxX: halfX, minZ: -halfZ, maxZ: halfZ,
+      x, z, angle: 0
+    });
+    wallSegments.push({ x, z, halfX, halfZ, angle: 0, axis: horizontal ? 'x' : 'z' });
   };
 
   for (const cell of cells.values()) {
@@ -215,6 +220,9 @@ function createWorld() {
   addWallInstances(wallGeo, horizontalWalls);
   addWallInstances(wallGeoRotated, verticalWalls);
 
+  // Circular stone boundary around the starting plaza, with two opposite gateways.
+  addCircularPlazaWall(wallMaterial);
+
   // Central start clearing: a soft grassy circle, kept free of walls by the maze generator.
   const clearing = new THREE.Mesh(
     new THREE.CircleGeometry(18.5, 72),
@@ -243,6 +251,63 @@ function createWorld() {
 }
 
 function key(x, z) { return `${x},${z}`; }
+
+
+function addCircularPlazaWall(material) {
+  const radius = 21.8;
+  const segments = 96;
+  const segmentLength = (Math.PI * 2 * radius) / segments;
+  const openingHalfAngle = 0.205; // about 9 m wide at the ring radius
+  const geometry = new THREE.BoxGeometry(WALL_THICKNESS, WALL_HEIGHT, 1);
+  const instances = [];
+
+  for (let i = 0; i < segments; i++) {
+    const angle = (i + 0.5) * Math.PI * 2 / segments;
+    const atEastGate = Math.abs(normalizeAngle(angle)) < openingHalfAngle;
+    const atWestGate = Math.abs(Math.abs(normalizeAngle(angle)) - Math.PI) < openingHalfAngle;
+    if (atEastGate || atWestGate) continue;
+
+    const rotationY = -angle;
+    const x = Math.cos(angle) * radius;
+    const z = Math.sin(angle) * radius;
+    const length = segmentLength + 0.08;
+    instances.push({ x, z, rotationY, length });
+    wallColliders.push({
+      minX: -WALL_THICKNESS / 2,
+      maxX: WALL_THICKNESS / 2,
+      minZ: -length / 2,
+      maxZ: length / 2,
+      x, z, angle: rotationY
+    });
+    wallSegments.push({
+      x, z, halfX: WALL_THICKNESS / 2, halfZ: length / 2,
+      angle: rotationY, axis: 'z', circular: true
+    });
+  }
+
+  const mesh = new THREE.InstancedMesh(geometry, material, instances.length);
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < instances.length; i++) {
+    const item = instances[i];
+    dummy.position.set(item.x, WALL_HEIGHT / 2, item.z);
+    dummy.rotation.set(0, item.rotationY, 0);
+    dummy.scale.set(1, 1, item.length);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  mesh.computeBoundingSphere();
+  scene.add(mesh);
+}
+
+function normalizeAngle(angle) {
+  let a = angle;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
 
 function generateMazeCells() {
   const cells = new Map();
@@ -277,41 +342,52 @@ function generateMazeCells() {
     stack.push(chosen.next);
   }
 
-  // Open the middle into a broad circular plaza with several exits into the maze.
+  // Clear the middle for a circular plaza; the two gates are opened below.
   for (const cell of cells.values()) {
     const cx = cell.x * CELL;
     const cz = cell.z * CELL;
     for (const d of dirs) {
       const edgeX = cx + d.dx * HALF;
       const edgeZ = cz + d.dz * HALF;
-      if (Math.hypot(edgeX, edgeZ) < 19.3) {
+      if (Math.hypot(edgeX, edgeZ) < 21.9) {
         cell.walls[d.wall] = false;
         const neighbor = cells.get(key(cell.x + d.dx, cell.z + d.dz));
         if (neighbor) neighbor.walls[d.opposite] = false;
       }
     }
   }
+
+  // Two and only two exits leave the circular starting plaza, exactly opposite one another.
+  const eastGate = cells.get(key(2, 0));
+  const westGate = cells.get(key(-2, 0));
+  if (eastGate) eastGate.walls.E = false;
+  if (westGate) westGate.walls.W = false;
+  const eastOutside = cells.get(key(3, 0));
+  const westOutside = cells.get(key(-3, 0));
+  if (eastOutside) eastOutside.walls.W = false;
+  if (westOutside) westOutside.walls.E = false;
   return cells;
 }
 
 async function loadCharacters() {
   const loader = new FBXLoader();
-  loadingDetail.textContent = 'Leyendo Running.fbx e Idle.fbx';
-  const [runningFBX, idleFBX] = await Promise.all([
+  loadingDetail.textContent = 'Cargando Swat y sus animaciones';
+  const [swatFBX, runningFBX, idleFBX] = await Promise.all([
+    loader.loadAsync(`${ASSET}T-Pose.fbx`),
     loader.loadAsync(`${ASSET}Running.fbx`),
     loader.loadAsync(`${ASSET}Idle.fbx`)
   ]);
 
-  if (!runningFBX.children.length) throw new Error('Running.fbx no contiene un modelo 3D visible.');
+  if (!swatFBX.children.length) throw new Error('T-Pose.fbx no contiene un modelo 3D visible.');
   runningClip = makeInPlaceClip(runningFBX.animations?.[0] || null);
   idleClip = makeInPlaceClip(idleFBX.animations?.[0] || null);
   if (!runningClip) console.warn('No se encontró una animación dentro de Running.fbx.');
   if (!idleClip) console.warn('No se encontró una animación dentro de Idle.fbx.');
 
-  const character = runningFBX;
+  // T-Pose.fbx is the new Swat body. Running/Idle are used only as animation clips;
+  // all three exports use Mixamo bone names, allowing the clips to drive this skeleton.
+  const character = swatFBX;
   prepareCharacterModel(character, 1.92);
-  // Idle.fbx also contains its own skinned character mesh, so it can serve as a second body.
-  prepareCharacterModel(idleFBX, 1.92);
 
   playerRoot = new THREE.Group();
   playerRoot.position.set(0, 0, 0);
@@ -333,30 +409,7 @@ async function loadCharacters() {
   if (idleAction) { idleAction.play(); activeAction = idleAction; }
   else if (runningAction) { runningAction.play(); activeAction = runningAction; }
 
-  addNameLabel(playerRoot, 'JUGADOR', '#173d2e');
-
-  // Three figures are shown in the starting plaza: the Running body, the separate
-  // skinned body included in Idle.fbx, and one temporary clone while a third unique FBX is absent.
-  const npcDefinitions = [
-    { body: idleFBX, x: -6.2, z: -5.0, name: 'PERSONAJE 02', tint: 0x8a9fc5 },
-    { body: SkeletonUtils.clone(character), x: 6.2, z: -5.0, name: 'PERSONAJE 03', tint: 0xb7a078 }
-  ];
-  for (const info of npcDefinitions) {
-    const body = info.body;
-    tintModel(body, info.tint);
-    const group = new THREE.Group();
-    group.position.set(info.x, 0, info.z);
-    const visual = new THREE.Group();
-    visual.add(body);
-    visual.rotation.y = Math.PI;
-    group.add(visual);
-    scene.add(group);
-    addNameLabel(group, info.name, '#34445f');
-    const mixer = new THREE.AnimationMixer(body);
-    const idle = idleClip ? mixer.clipAction(idleClip) : null;
-    if (idle) idle.play();
-    npcCharacters.push({ root: group, mixer, idle });
-  }
+  revealNearbyWorld();
 }
 
 function prepareCharacterModel(object, targetHeight) {
@@ -384,46 +437,6 @@ function tuneMaterial(material) {
   if ('roughness' in mat) mat.roughness = Math.max(.58, mat.roughness ?? .8);
   if ('metalness' in mat) mat.metalness = 0;
   return mat;
-}
-
-function tintModel(object, tint) {
-  const tintColor = new THREE.Color(tint);
-  object.traverse((child) => {
-    if (!child.isMesh || !child.material) return;
-    const apply = (m) => {
-      const mat = m.clone();
-      if (mat.color) mat.color.lerp(tintColor, .16);
-      return mat;
-    };
-    child.material = Array.isArray(child.material) ? child.material.map(apply) : apply(child.material);
-  });
-}
-
-function addNameLabel(parent, label, color) {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512; canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = 'rgba(248,250,241,.91)';
-  roundRect(ctx, 10, 15, 492, 98, 26); ctx.fill();
-  ctx.strokeStyle = 'rgba(39,56,43,.22)'; ctx.lineWidth = 4; roundRect(ctx, 10, 15, 492, 98, 26); ctx.stroke();
-  ctx.fillStyle = color;
-  ctx.font = '800 43px system-ui, sans-serif';
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(label, 256, 65);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }));
-  sprite.scale.set(3.3, .83, 1);
-  sprite.position.set(0, 2.65, 0);
-  parent.add(sprite);
-}
-
-function roundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-  ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-  ctx.lineTo(x + r, y + h); ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-  ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y); ctx.closePath();
 }
 
 function setupControls() {
@@ -527,14 +540,25 @@ function updatePlayer(delta) {
   }
 }
 
+function worldToWallLocal(x, z, wall) {
+  const dx = x - wall.x;
+  const dz = z - wall.z;
+  const angle = wall.angle || 0;
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  return { x: c * dx - s * dz, z: s * dx + c * dz };
+}
+
 function canOccupy(x, z) {
-  // Circular player-vs-wall collision against every nearby axis-aligned wall segment.
+  // Circle-vs-oriented-box collision. This also handles the curved plaza wall segments.
   for (const wall of wallColliders) {
-    if (x + PLAYER_RADIUS < wall.minX || x - PLAYER_RADIUS > wall.maxX || z + PLAYER_RADIUS < wall.minZ || z - PLAYER_RADIUS > wall.maxZ) continue;
-    const closestX = clamp(x, wall.minX, wall.maxX);
-    const closestZ = clamp(z, wall.minZ, wall.maxZ);
-    const dx = x - closestX;
-    const dz = z - closestZ;
+    const local = worldToWallLocal(x, z, wall);
+    if (local.x + PLAYER_RADIUS < wall.minX || local.x - PLAYER_RADIUS > wall.maxX ||
+        local.z + PLAYER_RADIUS < wall.minZ || local.z - PLAYER_RADIUS > wall.maxZ) continue;
+    const closestX = clamp(local.x, wall.minX, wall.maxX);
+    const closestZ = clamp(local.z, wall.minZ, wall.maxZ);
+    const dx = local.x - closestX;
+    const dz = local.z - closestZ;
     if (dx * dx + dz * dz < PLAYER_RADIUS * PLAYER_RADIUS) return false;
   }
   return true;
@@ -558,11 +582,20 @@ function switchAction(next) {
 }
 
 function rayBoxDistance2D(originX, originZ, dirX, dirZ, box, maxDistance) {
+  const angle = box.angle || 0;
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  const dx = originX - box.x;
+  const dz = originZ - box.z;
+  const localOriginX = c * dx - s * dz;
+  const localOriginZ = s * dx + c * dz;
+  const localDirX = c * dirX - s * dirZ;
+  const localDirZ = s * dirX + c * dirZ;
   let near = 0;
   let far = maxDistance;
   const axes = [
-    [originX, dirX, box.minX - 0.20, box.maxX + 0.20],
-    [originZ, dirZ, box.minZ - 0.20, box.maxZ + 0.20]
+    [localOriginX, localDirX, box.minX - 0.20, box.maxX + 0.20],
+    [localOriginZ, localDirZ, box.minZ - 0.20, box.maxZ + 0.20]
   ];
   for (const [origin, direction, min, max] of axes) {
     if (Math.abs(direction) < 1e-7) {
@@ -577,6 +610,47 @@ function rayBoxDistance2D(originX, originZ, dirX, dirZ, box, maxDistance) {
     if (far < near) return null;
   }
   return near >= 0 && near <= maxDistance ? near : null;
+}
+
+function hasClearMapRay(targetX, targetZ, ignoredWallIndex = -1) {
+  const startX = playerRoot.position.x;
+  const startZ = playerRoot.position.z;
+  const dx = targetX - startX;
+  const dz = targetZ - startZ;
+  const distance = Math.hypot(dx, dz);
+  if (distance < 0.001) return true;
+  const dirX = dx / distance;
+  const dirZ = dz / distance;
+  const maxDistance = Math.max(0, distance - 0.42);
+  for (let i = 0; i < wallColliders.length; i++) {
+    if (i === ignoredWallIndex) continue;
+    const hit = rayBoxDistance2D(startX, startZ, dirX, dirZ, wallColliders[i], maxDistance);
+    if (hit !== null && hit < maxDistance) return false;
+  }
+  return true;
+}
+
+function revealNearbyWorld() {
+  if (!playerRoot) return;
+  const px = playerRoot.position.x;
+  const pz = playerRoot.position.z;
+  const cellRadius = EXPLORE_RADIUS + CELL * 0.6;
+
+  for (const cell of worldCells) {
+    const wx = cell.x * CELL;
+    const wz = cell.z * CELL;
+    const distance = Math.hypot(wx - px, wz - pz);
+    if (distance > cellRadius || exploredCells.has(key(cell.x, cell.z))) continue;
+    if (hasClearMapRay(wx, wz)) exploredCells.add(key(cell.x, cell.z));
+  }
+
+  for (let i = 0; i < wallSegments.length; i++) {
+    if (exploredWalls.has(i)) continue;
+    const wall = wallSegments[i];
+    const distance = Math.hypot(wall.x - px, wall.z - pz);
+    if (distance > cellRadius + CELL * 0.35) continue;
+    if (hasClearMapRay(wall.x, wall.z, i)) exploredWalls.add(i);
+  }
 }
 
 function updateCamera(delta) {
@@ -628,46 +702,104 @@ function updateCamera(delta) {
 
 function drawMinimap() {
   const w = minimap.width, h = minimap.height;
+  const cx = w / 2, cy = h / 2;
   mapCtx.clearRect(0, 0, w, h);
   mapCtx.save();
-  mapCtx.beginPath(); mapCtx.arc(w/2, h/2, 86, 0, Math.PI * 2); mapCtx.clip();
-  mapCtx.fillStyle = 'rgba(20,39,34,.88)'; mapCtx.fillRect(0, 0, w, h);
+  mapCtx.beginPath();
+  mapCtx.arc(cx, cy, 86, 0, Math.PI * 2);
+  mapCtx.clip();
+  mapCtx.fillStyle = 'rgba(16,31,29,.94)';
+  mapCtx.fillRect(0, 0, w, h);
+
   if (playerRoot) {
-    const range = 122;
-    const scale = 82 / range;
     const px = playerRoot.position.x;
     const pz = playerRoot.position.z;
-    mapCtx.strokeStyle = 'rgba(223,218,183,.82)';
-    mapCtx.lineWidth = 1.65;
-    for (const wall of wallSegments) {
-      const cx = wall.x - px;
-      const cz = wall.z - pz;
-      if (Math.abs(cx) > range || Math.abs(cz) > range) continue;
+    const direction = lastMoveDirection;
+    const facing = Math.atan2(direction.x, -direction.z);
+    const c = Math.cos(facing);
+    const s = Math.sin(facing);
+    const scale = 82 / MAP_RANGE;
+    const toMap = (x, z) => {
+      const dx = x - px;
+      const dz = z - pz;
+      const rx = c * dx + s * dz;
+      const rz = -s * dx + c * dz;
+      return { x: cx + rx * scale, y: cy + rz * scale };
+    };
+
+    // Only cells already uncovered by the player's exploration are displayed.
+    mapCtx.fillStyle = 'rgba(90,119,88,.28)';
+    for (const cell of worldCells) {
+      if (!exploredCells.has(key(cell.x, cell.z))) continue;
+      const x = cell.x * CELL;
+      const z = cell.z * CELL;
+      const corners = [
+        toMap(x - HALF, z - HALF), toMap(x + HALF, z - HALF),
+        toMap(x + HALF, z + HALF), toMap(x - HALF, z + HALF)
+      ];
       mapCtx.beginPath();
-      if (wall.halfX > wall.halfZ) {
-        mapCtx.moveTo(w/2 + (cx - wall.halfX) * scale, h/2 + cz * scale);
-        mapCtx.lineTo(w/2 + (cx + wall.halfX) * scale, h/2 + cz * scale);
+      mapCtx.moveTo(corners[0].x, corners[0].y);
+      for (let i = 1; i < corners.length; i++) mapCtx.lineTo(corners[i].x, corners[i].y);
+      mapCtx.closePath();
+      mapCtx.fill();
+    }
+
+    // Revealed walls stay visible after the player has moved away from them.
+    mapCtx.strokeStyle = 'rgba(221,211,177,.96)';
+    mapCtx.lineWidth = 2.0;
+    mapCtx.lineCap = 'round';
+    for (const wallIndex of exploredWalls) {
+      const wall = wallSegments[wallIndex];
+      if (!wall) continue;
+      let ax, az, bx, bz;
+      if (wall.axis === 'x') {
+        ax = wall.x - wall.halfX; az = wall.z;
+        bx = wall.x + wall.halfX; bz = wall.z;
       } else {
-        mapCtx.moveTo(w/2 + cx * scale, h/2 + (cz - wall.halfZ) * scale);
-        mapCtx.lineTo(w/2 + cx * scale, h/2 + (cz + wall.halfZ) * scale);
+        const ux = Math.sin(wall.angle || 0);
+        const uz = Math.cos(wall.angle || 0);
+        ax = wall.x - ux * wall.halfZ; az = wall.z - uz * wall.halfZ;
+        bx = wall.x + ux * wall.halfZ; bz = wall.z + uz * wall.halfZ;
       }
+      const a = toMap(ax, az);
+      const b = toMap(bx, bz);
+      if (Math.abs(a.x - cx) > 90 && Math.abs(b.x - cx) > 90 &&
+          Math.abs(a.y - cy) > 90 && Math.abs(b.y - cy) > 90) continue;
+      mapCtx.beginPath();
+      mapCtx.moveTo(a.x, a.y);
+      mapCtx.lineTo(b.x, b.y);
       mapCtx.stroke();
     }
+
+    // A translucent GPS-style viewing cone points to the top of the rotated map.
+    mapCtx.fillStyle = 'rgba(255,220,112,.19)';
+    mapCtx.beginPath();
+    mapCtx.moveTo(cx, cy);
+    mapCtx.lineTo(cx - 15, cy - 31);
+    mapCtx.arc(cx, cy, 34, -Math.PI / 2 - 0.46, -Math.PI / 2 + 0.46);
+    mapCtx.closePath();
+    mapCtx.fill();
+
+    // Player arrow remains centred while the explored world rotates around it.
     mapCtx.fillStyle = '#ffe27d';
-    mapCtx.beginPath(); mapCtx.arc(w/2, h/2, 4.2, 0, Math.PI*2); mapCtx.fill();
-    mapCtx.strokeStyle = 'rgba(255,226,125,.8)'; mapCtx.lineWidth = 1;
-    mapCtx.beginPath(); mapCtx.moveTo(w/2, h/2); mapCtx.lineTo(w/2 + lastMoveDirection.x * 12, h/2 + lastMoveDirection.z * 12); mapCtx.stroke();
-    for (const npc of npcCharacters) {
-      const nx = w/2 + (npc.root.position.x - px) * scale;
-      const nz = h/2 + (npc.root.position.z - pz) * scale;
-      if (Math.hypot(nx - w/2, nz - h/2) < 82) {
-        mapCtx.fillStyle = '#8ed3ff'; mapCtx.beginPath(); mapCtx.arc(nx, nz, 3, 0, Math.PI*2); mapCtx.fill();
-      }
-    }
+    mapCtx.strokeStyle = 'rgba(26,37,31,.9)';
+    mapCtx.lineWidth = 1.5;
+    mapCtx.beginPath();
+    mapCtx.moveTo(cx, cy - 7);
+    mapCtx.lineTo(cx + 5.5, cy + 5.5);
+    mapCtx.lineTo(cx, cy + 3);
+    mapCtx.lineTo(cx - 5.5, cy + 5.5);
+    mapCtx.closePath();
+    mapCtx.fill();
+    mapCtx.stroke();
   }
+
   mapCtx.restore();
-  mapCtx.strokeStyle = 'rgba(239,244,225,.78)'; mapCtx.lineWidth = 2;
-  mapCtx.beginPath(); mapCtx.arc(w/2, h/2, 87, 0, Math.PI*2); mapCtx.stroke();
+  mapCtx.strokeStyle = 'rgba(239,244,225,.78)';
+  mapCtx.lineWidth = 2;
+  mapCtx.beginPath();
+  mapCtx.arc(cx, cy, 87, 0, Math.PI * 2);
+  mapCtx.stroke();
 }
 
 function animate() {
@@ -676,10 +808,9 @@ function animate() {
   elapsed += delta;
   mapTimer += delta;
   if (playerMixer) playerMixer.update(delta);
-  for (const npc of npcCharacters) npc.mixer.update(delta);
   if (playerRoot) updatePlayer(delta);
   updateCamera(delta);
-  if (mapTimer >= .12) { drawMinimap(); mapTimer = 0; }
+  if (mapTimer >= .18) { revealNearbyWorld(); drawMinimap(); mapTimer = 0; }
   renderer.render(scene, camera);
 }
 
