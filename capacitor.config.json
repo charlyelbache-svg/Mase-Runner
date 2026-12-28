@@ -1,0 +1,6 @@
+{
+  "appId": "com.mazerunner.nivel01",
+  "appName": "Maze Runner",
+  "webDir": "dist",
+  "bundledWebRuntime": false
+}
