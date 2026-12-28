@@ -13,7 +13,7 @@ body { overscroll-behavior: none; }
 #game-container, #game-container canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 #game-container canvas { touch-action: none; }
 .top-hud { position: absolute; z-index: 3; top: max(12px, env(safe-area-inset-top)); left: 14px; right: 14px; display: flex; justify-content: space-between; align-items: flex-start; pointer-events: none; }
-.level-card, .map-card, .character-tag, .reset-camera { color: var(--text); background: var(--glass); border: 1px solid var(--line); box-shadow: 0 8px 26px rgba(10, 20, 20, .18); backdrop-filter: blur(10px); }
+.level-card, .map-card, .reset-camera { color: var(--text); background: var(--glass); border: 1px solid var(--line); box-shadow: 0 8px 26px rgba(10, 20, 20, .18); backdrop-filter: blur(10px); }
 .level-card { display: flex; flex-direction: column; gap: 3px; padding: 11px 14px; border-radius: 13px; min-width: 180px; }
 .eyebrow { font-size: 9px; font-weight: 800; letter-spacing: .18em; color: #c5e8ab; }
 .level-card strong { font-size: 14px; letter-spacing: .06em; }
@@ -28,8 +28,6 @@ body { overscroll-behavior: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .hidden { display: none !important; }
 .bottom-hud { position: absolute; z-index: 3; left: 14px; right: 14px; bottom: max(12px, env(safe-area-inset-bottom)); display: flex; justify-content: space-between; align-items: center; pointer-events: none; }
-.character-tag { display: inline-flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 999px; font-size: 9px; letter-spacing: .12em; font-weight: 800; }
-.status-dot { width: 7px; height: 7px; border-radius: 50%; background: #b8e67a; box-shadow: 0 0 10px #b8e67a; }
 .controls-hint { color: rgba(22,35,32,.82); text-shadow: 0 1px 2px rgba(255,255,255,.45); font-size: 9px; font-weight: 800; letter-spacing: .08em; }
 .joystick { position: absolute; z-index: 4; left: max(18px, env(safe-area-inset-left)); bottom: max(60px, calc(env(safe-area-inset-bottom) + 48px)); width: 126px; height: 126px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; color: rgba(255,255,255,.68); font-size: 8px; font-weight: 800; letter-spacing: .16em; pointer-events: auto; touch-action: none; user-select: none; }
 .joystick-ring { width: 104px; height: 104px; border-radius: 50%; display: grid; place-items: center; background: rgba(23,35,35,.24); border: 1px solid rgba(255,255,255,.42); box-shadow: inset 0 0 22px rgba(0,0,0,.12), 0 6px 20px rgba(0,0,0,.15); }
