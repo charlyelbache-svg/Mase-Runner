@@ -8,6 +8,10 @@ const HALF = CELL / 2;
 const GRID_RADIUS = 12.25;
 const WALL_HEIGHT = 9.2;
 const WALL_THICKNESS = 0.82;
+const PLAZA_RADIUS = 21.8;
+const PLAZA_GATE_HALF_ANGLE = 0.215;
+const EXIT_CELL = { x: 0, z: -12 };
+const MAP_PADDING = 9;
 const PLAYER_RADIUS = 0.98;
 const PLAYER_SPEED = 6.2;
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
@@ -29,11 +33,12 @@ let playerVisual;
 let idleClip, runningClip;
 const exploredCells = new Set();
 const exploredWalls = new Set();
-const MAP_RANGE = 43;
 const EXPLORE_RADIUS = CELL * 3.0;
 let wallColliders = [];
 let wallSegments = [];
 let worldCells = [];
+let mazeExit = null;
+let mapWorldBounds = { minX: -120, maxX: 120, minZ: -120, maxZ: 120 };
 let cameraYaw = 0;
 let cameraPitch = 0.22;
 let cameraDragging = false;
@@ -98,14 +103,14 @@ function initScene() {
   window.addEventListener('resize', onResize);
 }
 
-function loadTiledTexture(relativePath, repeatX, repeatY, maxAnisotropy = 8) {
+function loadTiledTexture(relativePath, repeatX, repeatY, maxAnisotropy = 8, colorSpace = THREE.SRGBColorSpace) {
   const texture = new THREE.TextureLoader().load(
     `${ASSET}${relativePath}`,
     undefined,
     undefined,
     (error) => console.error(`No se pudo cargar la textura ${relativePath}`, error)
   );
-  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.colorSpace = colorSpace;
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
   texture.repeat.set(repeatX, repeatY);
@@ -146,12 +151,18 @@ function makeInPlaceClip(sourceClip) {
 
 function createWorld() {
   const groundTexture = loadTiledTexture('textures/ground_dirt_grass.png', 22, 22);
+  const groundHeight = loadTiledTexture('textures/ground_dirt_grass_height.png', 22, 22, 4, THREE.NoColorSpace);
+  const dryTexture = loadTiledTexture('textures/ground_dry.png', 2.8, 2.8);
+  const dryHeight = loadTiledTexture('textures/ground_dry_height.png', 2.8, 2.8, 4, THREE.NoColorSpace);
   const clearingTexture = groundTexture.clone();
   clearingTexture.repeat.set(3.2, 3.2);
 
   const ground = new THREE.Mesh(
     new THREE.CircleGeometry(139, 128),
-    new THREE.MeshStandardMaterial({ map: groundTexture, roughness: 1, color: 0xffffff })
+    new THREE.MeshStandardMaterial({
+      map: groundTexture, bumpMap: groundHeight, bumpScale: 0.075,
+      roughness: 1, color: 0xffffff
+    })
   );
   ground.rotation.x = -Math.PI / 2;
   ground.position.y = -0.04;
@@ -169,26 +180,45 @@ function createWorld() {
 
   const cells = generateMazeCells();
   worldCells = [...cells.values()];
+  mapWorldBounds = getWorldMapBounds(worldCells);
+
+  // Retain the original textures and mix them with the two new wall variants.
   const wallTexture = loadTiledTexture('textures/wall_stone.png', 2, 2);
-  const wallMaterial = new THREE.MeshStandardMaterial({
-    map: wallTexture,
-    roughness: .94,
-    metalness: 0,
-    color: 0xffffff
-  });
+  const wallHeight = loadTiledTexture('textures/wall_stone_height.png', 2, 2, 4, THREE.NoColorSpace);
+  const darkTexture = loadTiledTexture('textures/wall_stone_dark.png', 2, 2);
+  const darkHeight = loadTiledTexture('textures/wall_stone_dark_height.png', 2, 2, 4, THREE.NoColorSpace);
+  const mossTexture = loadTiledTexture('textures/wall_stone_moss.png', 2, 2);
+  const mossHeight = loadTiledTexture('textures/wall_stone_moss_height.png', 2, 2, 4, THREE.NoColorSpace);
+
+  const wallMaterials = [
+    new THREE.MeshStandardMaterial({ map: wallTexture, bumpMap: wallHeight, bumpScale: 0.13, roughness: 0.96, metalness: 0 }),
+    new THREE.MeshStandardMaterial({ map: darkTexture, bumpMap: darkHeight, bumpScale: 0.15, roughness: 0.98, metalness: 0 }),
+    new THREE.MeshStandardMaterial({ map: mossTexture, bumpMap: mossHeight, bumpScale: 0.16, roughness: 1, metalness: 0 })
+  ];
+
   const wallGeo = new THREE.BoxGeometry(CELL + .16, WALL_HEIGHT, WALL_THICKNESS);
   const wallGeoRotated = new THREE.BoxGeometry(WALL_THICKNESS, WALL_HEIGHT, CELL + .16);
-  const horizontalWalls = [];
-  const verticalWalls = [];
+  const batches = wallMaterials.map(() => ({ horizontal: [], vertical: [] }));
+
   const addWall = (x, z, horizontal) => {
-    (horizontal ? horizontalWalls : verticalWalls).push({ x, z });
-    const halfX = horizontal ? (CELL + .16) / 2 : WALL_THICKNESS / 2;
-    const halfZ = horizontal ? WALL_THICKNESS / 2 : (CELL + .16) / 2;
-    wallColliders.push({
-      minX: -halfX, maxX: halfX, minZ: -halfZ, maxZ: halfZ,
-      x, z, angle: 0
-    });
-    wallSegments.push({ x, z, halfX, halfZ, angle: 0, axis: horizontal ? 'x' : 'z' });
+    const pieces = clipWallToPlaza(x, z, horizontal);
+    const variant = wallMaterialVariant(x, z);
+    for (const piece of pieces) {
+      const length = piece.length;
+      if (length < 0.18) continue;
+      const halfX = horizontal ? length / 2 : WALL_THICKNESS / 2;
+      const halfZ = horizontal ? WALL_THICKNESS / 2 : length / 2;
+      const item = { x: piece.x, z: piece.z, length };
+      (horizontal ? batches[variant].horizontal : batches[variant].vertical).push(item);
+      wallColliders.push({
+        minX: -halfX, maxX: halfX, minZ: -halfZ, maxZ: halfZ,
+        x: piece.x, z: piece.z, angle: 0
+      });
+      wallSegments.push({
+        x: piece.x, z: piece.z, halfX, halfZ,
+        angle: 0, axis: horizontal ? 'x' : 'z', circular: false
+      });
+    }
   };
 
   for (const cell of cells.values()) {
@@ -197,17 +227,19 @@ function createWorld() {
     if (cell.walls.N) addWall(x, z - HALF, true);
     if (cell.walls.E) addWall(x + HALF, z, false);
     // South and west are emitted only on the outside rim, avoiding duplicates.
-    if (!cells.has(key(cell.x, cell.z + 1))) addWall(x, z + HALF, true);
-    if (!cells.has(key(cell.x - 1, cell.z))) addWall(x - HALF, z, false);
+    if (!cells.has(key(cell.x, cell.z + 1)) && cell.walls.S) addWall(x, z + HALF, true);
+    if (!cells.has(key(cell.x - 1, cell.z)) && cell.walls.W) addWall(x - HALF, z, false);
   }
 
-  // Instancing keeps the many repeated wall blocks to two draw calls, which is friendlier to phones.
-  const addWallInstances = (geometry, positions) => {
+  // Instancing keeps the wall material variants efficient on Android.
+  const addWallInstances = (geometry, positions, material, horizontal) => {
     if (!positions.length) return;
-    const instances = new THREE.InstancedMesh(geometry, wallMaterial, positions.length);
+    const instances = new THREE.InstancedMesh(geometry, material, positions.length);
     const transform = new THREE.Object3D();
-    positions.forEach((p, i) => {
-      transform.position.set(p.x, WALL_HEIGHT / 2, p.z);
+    positions.forEach((item, i) => {
+      transform.position.set(item.x, WALL_HEIGHT / 2, item.z);
+      const scale = item.length / (CELL + .16);
+      transform.scale.set(horizontal ? scale : 1, 1, horizontal ? 1 : scale);
       transform.updateMatrix();
       instances.setMatrixAt(i, transform.matrix);
     });
@@ -217,13 +249,16 @@ function createWorld() {
     instances.computeBoundingSphere();
     scene.add(instances);
   };
-  addWallInstances(wallGeo, horizontalWalls);
-  addWallInstances(wallGeoRotated, verticalWalls);
 
-  // Circular stone boundary around the starting plaza, with two opposite gateways.
-  addCircularPlazaWall(wallMaterial);
+  batches.forEach((batch, index) => {
+    addWallInstances(wallGeo, batch.horizontal, wallMaterials[index], true);
+    addWallInstances(wallGeoRotated, batch.vertical, wallMaterials[index], false);
+  });
 
-  // Central start clearing: a soft grassy circle, kept free of walls by the maze generator.
+  // Circular plaza wall uses the original stone, while the adjoining maze walls
+  // are clipped to the same radius so both the meshes and colliders meet it.
+  addCircularPlazaWall(wallMaterials[0]);
+
   const clearing = new THREE.Mesh(
     new THREE.CircleGeometry(18.5, 72),
     new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, map: clearingTexture })
@@ -233,7 +268,6 @@ function createWorld() {
   clearing.receiveShadow = true;
   scene.add(clearing);
 
-  // A small landmark at the centre makes the starting clearing easy to recognise.
   const marker = new THREE.Mesh(
     new THREE.CylinderGeometry(1.25, 1.45, .28, 16),
     new THREE.MeshStandardMaterial({ color: 0xd4c49a, roughness: .9 })
@@ -248,29 +282,271 @@ function createWorld() {
   );
   markerTop.position.set(0, .31, 0);
   scene.add(markerTop);
+
+  createGroundWearPatches(dryTexture, dryHeight, worldCells);
+  createWallBaseDetails();
+  createExitGate(wallMaterials[0]);
+}
+
+function getWorldMapBounds(cells) {
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const cell of cells) {
+    const x = cell.x * CELL;
+    const z = cell.z * CELL;
+    minX = Math.min(minX, x - HALF);
+    maxX = Math.max(maxX, x + HALF);
+    minZ = Math.min(minZ, z - HALF);
+    maxZ = Math.max(maxZ, z + HALF);
+  }
+  return { minX, maxX, minZ, maxZ };
+}
+
+function wallMaterialVariant(x, z) {
+  // Larger, stable regions avoid a noisy patchwork of individual wall blocks.
+  const sx = Math.floor((x + 240) / (CELL * 3));
+  const sz = Math.floor((z + 240) / (CELL * 3));
+  const value = Math.abs(Math.sin(sx * 127.1 + sz * 311.7) * 43758.5453) % 1;
+  if (value < 0.48) return 0;
+  return value < 0.75 ? 1 : 2;
+}
+
+function clipWallToPlaza(x, z, horizontal) {
+  const halfLength = (CELL + .16) / 2;
+  const fixed = horizontal ? z : x;
+  const start = (horizontal ? x : z) - halfLength;
+  const end = (horizontal ? x : z) + halfLength;
+  const intervals = [];
+
+  if (Math.abs(fixed) >= PLAZA_RADIUS) {
+    intervals.push([start, end]);
+  } else {
+    const inner = Math.sqrt(Math.max(0, PLAZA_RADIUS * PLAZA_RADIUS - fixed * fixed));
+    if (start < -inner) intervals.push([start, Math.min(end, -inner)]);
+    if (end > inner) intervals.push([Math.max(start, inner), end]);
+  }
+
+  return intervals
+    .filter(([a, b]) => b - a > .18)
+    .map(([a, b]) => {
+      const middle = (a + b) / 2;
+      return horizontal
+        ? { x: middle, z, length: b - a }
+        : { x, z: middle, length: b - a };
+    });
+}
+
+function createGroundWearPatches(dryTexture, dryHeight, cells) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  const gradient = ctx.createRadialGradient(128, 128, 38, 128, 128, 126);
+  gradient.addColorStop(0, 'rgba(255,255,255,1)');
+  gradient.addColorStop(.66, 'rgba(255,255,255,.92)');
+  gradient.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0, 0, 256, 256);
+  const alphaMap = new THREE.CanvasTexture(canvas);
+  alphaMap.colorSpace = THREE.NoColorSpace;
+
+  const material = new THREE.MeshStandardMaterial({
+    map: dryTexture, bumpMap: dryHeight, bumpScale: .055,
+    alphaMap, transparent: true, opacity: .82,
+    depthWrite: false, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1
+  });
+  const candidates = [];
+  for (const cell of cells) {
+    const x = cell.x * CELL;
+    const z = cell.z * CELL;
+    if (Math.hypot(x, z) < 28) continue;
+    const hash = Math.abs(Math.sin(cell.x * 91.7 + cell.z * 53.3) * 24634.6345) % 1;
+    if (hash > .14) continue;
+    const jitterX = Math.sin(cell.x * 21.3 + cell.z * 2.7) * 1.4;
+    const jitterZ = Math.cos(cell.z * 17.9 - cell.x * 4.1) * 1.4;
+    const radius = 2.8 + hash * 2.8;
+    candidates.push({ x: x + jitterX, z: z + jitterZ, radius, rotation: hash * Math.PI * 2 });
+  }
+  if (!candidates.length) return;
+
+  const patchGeometry = new THREE.CircleGeometry(1, 28);
+  const patches = new THREE.InstancedMesh(patchGeometry, material, candidates.length);
+  const dummy = new THREE.Object3D();
+  candidates.forEach((patch, i) => {
+    dummy.position.set(patch.x, .008, patch.z);
+    dummy.rotation.set(-Math.PI / 2, patch.rotation, 0);
+    dummy.scale.set(patch.radius, patch.radius, 1);
+    dummy.updateMatrix();
+    patches.setMatrixAt(i, dummy.matrix);
+  });
+  patches.instanceMatrix.needsUpdate = true;
+  patches.receiveShadow = true;
+  patches.computeBoundingSphere();
+  scene.add(patches);
+}
+
+function createWallBaseDetails() {
+  const rocks = [];
+  const plants = [];
+  for (let i = 0; i < wallSegments.length; i++) {
+    const wall = wallSegments[i];
+    if (wall.circular || Math.hypot(wall.x, wall.z) < 27) continue;
+    const hash = Math.abs(Math.sin(wall.x * 12.9898 + wall.z * 78.233) * 43758.5453) % 1;
+    if (hash > .25) continue;
+    const alongSeed = Math.abs(Math.sin(wall.x * 17.17 + wall.z * 43.91) * 19341.713) % 1;
+    const sideSeed = Math.abs(Math.sin(wall.x * 31.7 - wall.z * 7.13) * 9321.17) % 1;
+    const rotation = Math.abs(Math.sin(wall.x * 3.7 + wall.z * 19.1) * 6217.3) % 1;
+    const along = (alongSeed - .5) * (wall.axis === 'x' ? wall.halfX : wall.halfZ) * 1.5;
+    const side = sideSeed > .5 ? 1 : -1;
+    const offset = (wall.axis === 'x' ? wall.halfZ : wall.halfX) + .34;
+    const x = wall.x + (wall.axis === 'x' ? along : side * offset);
+    const z = wall.z + (wall.axis === 'z' ? along : side * offset);
+    if (hash < .13) plants.push({ x, z, scale: .65 + rotation * .75, rotation: rotation * Math.PI * 2 });
+    else rocks.push({ x, z, scale: .65 + rotation * .65, rotation: rotation * Math.PI * 2 });
+  }
+
+  if (rocks.length) {
+    const geometry = new THREE.DodecahedronGeometry(.34, 0);
+    const material = new THREE.MeshStandardMaterial({ color: 0x777568, roughness: 1 });
+    const mesh = new THREE.InstancedMesh(geometry, material, rocks.length);
+    const dummy = new THREE.Object3D();
+    rocks.forEach((item, i) => {
+      dummy.position.set(item.x, .22 * item.scale, item.z);
+      dummy.rotation.set(item.rotation * .3, item.rotation, item.rotation * .2);
+      dummy.scale.set(item.scale, item.scale * .62, item.scale * .86);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    mesh.computeBoundingSphere();
+    scene.add(mesh);
+  }
+
+  if (plants.length) {
+    const geometry = new THREE.ConeGeometry(.18, .72, 4);
+    const material = new THREE.MeshStandardMaterial({ color: 0x617b3d, roughness: 1 });
+    const mesh = new THREE.InstancedMesh(geometry, material, plants.length);
+    const dummy = new THREE.Object3D();
+    plants.forEach((item, i) => {
+      dummy.position.set(item.x, .36 * item.scale, item.z);
+      dummy.rotation.set(0, item.rotation, 0);
+      dummy.scale.set(item.scale, item.scale, item.scale);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    mesh.computeBoundingSphere();
+    scene.add(mesh);
+  }
+}
+
+function createExitGate(stoneMaterial) {
+  if (!mazeExit) return;
+  const edgeZ = mazeExit.z * CELL - HALF;
+  const centerX = mazeExit.x * CELL;
+  const pillarMaterial = stoneMaterial;
+  const trimMaterial = new THREE.MeshStandardMaterial({ color: 0xb49a61, roughness: .82, metalness: .05 });
+  const postGeometry = new THREE.BoxGeometry(.86, 8.7, 1.18);
+  const trimGeometry = new THREE.BoxGeometry(1.02, .32, 1.34);
+
+  for (const side of [-1, 1]) {
+    const x = centerX + side * 4.38;
+    const post = new THREE.Mesh(postGeometry, pillarMaterial);
+    post.position.set(x, 4.35, edgeZ);
+    post.castShadow = true;
+    post.receiveShadow = true;
+    scene.add(post);
+
+    const cap = new THREE.Mesh(trimGeometry, trimMaterial);
+    cap.position.set(x, 8.15, edgeZ);
+    cap.castShadow = true;
+    scene.add(cap);
+
+    const plinth = new THREE.Mesh(new THREE.BoxGeometry(1.18, .48, 1.42), trimMaterial);
+    plinth.position.set(x, .24, edgeZ);
+    plinth.castShadow = true;
+    plinth.receiveShadow = true;
+    scene.add(plinth);
+
+    // The physical gate posts participate in the same player/camera collision system.
+    wallColliders.push({ minX: -.59, maxX: .59, minZ: -.71, maxZ: .71, x, z: edgeZ, angle: 0 });
+  }
+
+  const lintel = new THREE.Mesh(new THREE.BoxGeometry(9.25, .92, 1.28), pillarMaterial);
+  lintel.position.set(centerX, 8.75, edgeZ);
+  lintel.castShadow = true;
+  lintel.receiveShadow = true;
+  scene.add(lintel);
+
+  const threshold = new THREE.Mesh(
+    new THREE.BoxGeometry(7.75, .18, 2.1),
+    new THREE.MeshStandardMaterial({ color: 0x9b927c, roughness: 1 })
+  );
+  threshold.position.set(centerX, .06, edgeZ + .78);
+  threshold.receiveShadow = true;
+  scene.add(threshold);
+
+  const signCanvas = document.createElement('canvas');
+  signCanvas.width = 512;
+  signCanvas.height = 128;
+  const signCtx = signCanvas.getContext('2d');
+  signCtx.fillStyle = '#493827';
+  signCtx.fillRect(0, 0, 512, 128);
+  signCtx.strokeStyle = '#d4bd82';
+  signCtx.lineWidth = 9;
+  signCtx.strokeRect(8, 8, 496, 112);
+  signCtx.fillStyle = '#f5e5bd';
+  signCtx.font = 'bold 72px Georgia, serif';
+  signCtx.textAlign = 'center';
+  signCtx.textBaseline = 'middle';
+  signCtx.fillText('SALIDA', 256, 67);
+  const signTexture = new THREE.CanvasTexture(signCanvas);
+  signTexture.colorSpace = THREE.SRGBColorSpace;
+  const sign = new THREE.Mesh(
+    new THREE.PlaneGeometry(6.9, 1.28),
+    new THREE.MeshStandardMaterial({ map: signTexture, roughness: .86, metalness: 0 })
+  );
+  sign.position.set(centerX, 10.05, edgeZ + .68);
+  sign.castShadow = true;
+  scene.add(sign);
+
+  // Amber stone markers make the gate recognizable without revealing it on the map.
+  const beaconMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffd27a, emissive: 0x9b5d12, emissiveIntensity: 1.4,
+    roughness: .42, metalness: .05
+  });
+  for (const side of [-1, 1]) {
+    const beacon = new THREE.Mesh(new THREE.OctahedronGeometry(.34, 0), beaconMaterial);
+    beacon.position.set(centerX + side * 3.45, 6.9, edgeZ + .12);
+    beacon.castShadow = true;
+    scene.add(beacon);
+  }
 }
 
 function key(x, z) { return `${x},${z}`; }
 
 
 function addCircularPlazaWall(material) {
-  const radius = 21.8;
-  const segments = 96;
+  const radius = PLAZA_RADIUS;
+  const segments = 128;
   const segmentLength = (Math.PI * 2 * radius) / segments;
-  const openingHalfAngle = 0.205; // about 9 m wide at the ring radius
+  const openingHalfAngle = PLAZA_GATE_HALF_ANGLE;
   const geometry = new THREE.BoxGeometry(WALL_THICKNESS, WALL_HEIGHT, 1);
   const instances = [];
 
   for (let i = 0; i < segments; i++) {
     const angle = (i + 0.5) * Math.PI * 2 / segments;
-    const atEastGate = Math.abs(normalizeAngle(angle)) < openingHalfAngle;
-    const atWestGate = Math.abs(Math.abs(normalizeAngle(angle)) - Math.PI) < openingHalfAngle;
+    const normalized = normalizeAngle(angle);
+    const atEastGate = Math.abs(normalized) < openingHalfAngle;
+    const atWestGate = Math.abs(Math.abs(normalized) - Math.PI) < openingHalfAngle;
     if (atEastGate || atWestGate) continue;
 
     const rotationY = -angle;
     const x = Math.cos(angle) * radius;
     const z = Math.sin(angle) * radius;
-    const length = segmentLength + 0.08;
+    const length = segmentLength + 0.12;
     instances.push({ x, z, rotationY, length });
     wallColliders.push({
       minX: -WALL_THICKNESS / 2,
@@ -320,7 +596,6 @@ function generateMazeCells() {
     }
   }
 
-  // Depth-first maze generation from the centre. The broad cell size creates generous passages.
   const dirs = [
     { dx: 0, dz: -1, wall: 'N', opposite: 'S' },
     { dx: 1, dz: 0, wall: 'E', opposite: 'W' },
@@ -342,22 +617,7 @@ function generateMazeCells() {
     stack.push(chosen.next);
   }
 
-  // Clear the middle for a circular plaza; the two gates are opened below.
-  for (const cell of cells.values()) {
-    const cx = cell.x * CELL;
-    const cz = cell.z * CELL;
-    for (const d of dirs) {
-      const edgeX = cx + d.dx * HALF;
-      const edgeZ = cz + d.dz * HALF;
-      if (Math.hypot(edgeX, edgeZ) < 21.9) {
-        cell.walls[d.wall] = false;
-        const neighbor = cells.get(key(cell.x + d.dx, cell.z + d.dz));
-        if (neighbor) neighbor.walls[d.opposite] = false;
-      }
-    }
-  }
-
-  // Two and only two exits leave the circular starting plaza, exactly opposite one another.
+  // Two opposite entrances in the central ring remain the only ways out of the plaza.
   const eastGate = cells.get(key(2, 0));
   const westGate = cells.get(key(-2, 0));
   if (eastGate) eastGate.walls.E = false;
@@ -366,6 +626,10 @@ function generateMazeCells() {
   const westOutside = cells.get(key(-3, 0));
   if (eastOutside) eastOutside.walls.W = false;
   if (westOutside) westOutside.walls.E = false;
+
+  // One outer boundary wall becomes a real, walk-through exit gate.
+  mazeExit = cells.get(key(EXIT_CELL.x, EXIT_CELL.z));
+  if (mazeExit) mazeExit.walls.N = false;
   return cells;
 }
 
@@ -703,103 +967,154 @@ function updateCamera(delta) {
 function drawMinimap() {
   const w = minimap.width, h = minimap.height;
   const cx = w / 2, cy = h / 2;
+  const radius = Math.min(w, h) / 2 - 5;
   mapCtx.clearRect(0, 0, w, h);
   mapCtx.save();
   mapCtx.beginPath();
-  mapCtx.arc(cx, cy, 86, 0, Math.PI * 2);
+  mapCtx.arc(cx, cy, radius, 0, Math.PI * 2);
   mapCtx.clip();
-  mapCtx.fillStyle = 'rgba(16,31,29,.94)';
+  mapCtx.fillStyle = '#05090a';
   mapCtx.fillRect(0, 0, w, h);
 
-  if (playerRoot) {
+  if (playerRoot && worldCells.length) {
     const px = playerRoot.position.x;
     const pz = playerRoot.position.z;
     const direction = lastMoveDirection;
     const facing = Math.atan2(direction.x, -direction.z);
     const c = Math.cos(facing);
-    const s = Math.sin(facing);
-    const scale = 82 / MAP_RANGE;
-    const toMap = (x, z) => {
-      const dx = x - px;
-      const dz = z - pz;
-      const rx = c * dx + s * dz;
-      const rz = -s * dx + c * dz;
-      return { x: cx + rx * scale, y: cy + rz * scale };
-    };
+    const sn = Math.sin(facing);
 
-    // Only cells already uncovered by the player's exploration are displayed.
-    mapCtx.fillStyle = 'rgba(90,119,88,.28)';
+    // Keep the complete maze in view instead of cropping to a local player window.
+    const bounds = mapWorldBounds;
+    const mapCenterX = (bounds.minX + bounds.maxX) / 2;
+    const mapCenterZ = (bounds.minZ + bounds.maxZ) / 2;
+    let farthest = 1;
+    // Measure the real circular footprint, not the unused corners of its square bounds.
     for (const cell of worldCells) {
-      if (!exploredCells.has(key(cell.x, cell.z))) continue;
       const x = cell.x * CELL;
       const z = cell.z * CELL;
-      const corners = [
+      for (const dx of [-HALF, HALF]) {
+        for (const dz of [-HALF, HALF]) {
+          farthest = Math.max(farthest, Math.hypot(x + dx - mapCenterX, z + dz - mapCenterZ));
+        }
+      }
+    }
+    // A fixed overview scale keeps every edge of the full labyrinth visible.
+    // The player marker moves over the overview instead of cropping the map.
+    const scale = (radius - MAP_PADDING) / farthest;
+    const toMap = (x, z) => {
+      const dx = x - mapCenterX;
+      const dz = z - mapCenterZ;
+      // Rotate the complete map around its centre so the player's facing stays up.
+      const rx = c * dx + sn * dz;
+      const rz = -sn * dx + c * dz;
+      return { x: cx + rx * scale, y: cy + rz * scale };
+    };
+    const playerPoint = toMap(px, pz);
+
+    // Full floor plan is present from the start, but every unexplored cell is black.
+    mapCtx.fillStyle = '#09100f';
+    for (const cell of worldCells) {
+      const x = cell.x * CELL;
+      const z = cell.z * CELL;
+      const cornersOnMap = [
         toMap(x - HALF, z - HALF), toMap(x + HALF, z - HALF),
         toMap(x + HALF, z + HALF), toMap(x - HALF, z + HALF)
       ];
       mapCtx.beginPath();
-      mapCtx.moveTo(corners[0].x, corners[0].y);
-      for (let i = 1; i < corners.length; i++) mapCtx.lineTo(corners[i].x, corners[i].y);
+      mapCtx.moveTo(cornersOnMap[0].x, cornersOnMap[0].y);
+      for (let i = 1; i < cornersOnMap.length; i++) mapCtx.lineTo(cornersOnMap[i].x, cornersOnMap[i].y);
       mapCtx.closePath();
       mapCtx.fill();
     }
 
-    // Revealed walls stay visible after the player has moved away from them.
-    mapCtx.strokeStyle = 'rgba(221,211,177,.96)';
-    mapCtx.lineWidth = 2.0;
-    mapCtx.lineCap = 'round';
-    for (const wallIndex of exploredWalls) {
-      const wall = wallSegments[wallIndex];
-      if (!wall) continue;
-      let ax, az, bx, bz;
-      if (wall.axis === 'x') {
-        ax = wall.x - wall.halfX; az = wall.z;
-        bx = wall.x + wall.halfX; bz = wall.z;
-      } else {
-        const ux = Math.sin(wall.angle || 0);
-        const uz = Math.cos(wall.angle || 0);
-        ax = wall.x - ux * wall.halfZ; az = wall.z - uz * wall.halfZ;
-        bx = wall.x + ux * wall.halfZ; bz = wall.z + uz * wall.halfZ;
-      }
+    // Discovered corridors remain illuminated permanently.
+    mapCtx.fillStyle = 'rgba(102,137,85,.88)';
+    for (const cell of worldCells) {
+      if (!exploredCells.has(key(cell.x, cell.z))) continue;
+      const x = cell.x * CELL;
+      const z = cell.z * CELL;
+      const points = [
+        toMap(x - HALF, z - HALF), toMap(x + HALF, z - HALF),
+        toMap(x + HALF, z + HALF), toMap(x - HALF, z + HALF)
+      ];
+      mapCtx.beginPath();
+      mapCtx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) mapCtx.lineTo(points[i].x, points[i].y);
+      mapCtx.closePath();
+      mapCtx.fill();
+    }
+
+    // Draw every wall as a very dark silhouette, including areas not yet explored.
+    mapCtx.strokeStyle = 'rgba(45,57,51,.82)';
+    mapCtx.lineWidth = Math.max(.65, 1.25 * scale / .45);
+    mapCtx.lineCap = 'square';
+    for (const wall of wallSegments) {
+      const [ax, az, bx, bz] = wallEndpoints(wall);
       const a = toMap(ax, az);
       const b = toMap(bx, bz);
-      if (Math.abs(a.x - cx) > 90 && Math.abs(b.x - cx) > 90 &&
-          Math.abs(a.y - cy) > 90 && Math.abs(b.y - cy) > 90) continue;
       mapCtx.beginPath();
       mapCtx.moveTo(a.x, a.y);
       mapCtx.lineTo(b.x, b.y);
       mapCtx.stroke();
     }
 
-    // A translucent GPS-style viewing cone points to the top of the rotated map.
-    mapCtx.fillStyle = 'rgba(255,220,112,.19)';
+    // Revealed walls are brighter and stay visible after the player moves away.
+    mapCtx.strokeStyle = 'rgba(229,218,185,.98)';
+    mapCtx.lineWidth = Math.max(1.0, 2.05 * scale / .45);
+    mapCtx.lineCap = 'round';
+    for (const wallIndex of exploredWalls) {
+      const wall = wallSegments[wallIndex];
+      if (!wall) continue;
+      const [ax, az, bx, bz] = wallEndpoints(wall);
+      const a = toMap(ax, az);
+      const b = toMap(bx, bz);
+      mapCtx.beginPath();
+      mapCtx.moveTo(a.x, a.y);
+      mapCtx.lineTo(b.x, b.y);
+      mapCtx.stroke();
+    }
+
+    // A small GPS-style cone remains fixed at the centre, pointing up the map.
+    mapCtx.fillStyle = 'rgba(255,218,104,.22)';
     mapCtx.beginPath();
-    mapCtx.moveTo(cx, cy);
-    mapCtx.lineTo(cx - 15, cy - 31);
-    mapCtx.arc(cx, cy, 34, -Math.PI / 2 - 0.46, -Math.PI / 2 + 0.46);
+    mapCtx.moveTo(playerPoint.x, playerPoint.y);
+    mapCtx.lineTo(playerPoint.x - 14, playerPoint.y - 31);
+    mapCtx.arc(playerPoint.x, playerPoint.y, 34, -Math.PI / 2 - .43, -Math.PI / 2 + .43);
     mapCtx.closePath();
     mapCtx.fill();
 
-    // Player arrow remains centred while the explored world rotates around it.
     mapCtx.fillStyle = '#ffe27d';
-    mapCtx.strokeStyle = 'rgba(26,37,31,.9)';
-    mapCtx.lineWidth = 1.5;
+    mapCtx.strokeStyle = 'rgba(17,27,23,.95)';
+    mapCtx.lineWidth = 1.6;
     mapCtx.beginPath();
-    mapCtx.moveTo(cx, cy - 7);
-    mapCtx.lineTo(cx + 5.5, cy + 5.5);
-    mapCtx.lineTo(cx, cy + 3);
-    mapCtx.lineTo(cx - 5.5, cy + 5.5);
+    mapCtx.moveTo(playerPoint.x, playerPoint.y - 7.5);
+    mapCtx.lineTo(playerPoint.x + 5.8, playerPoint.y + 5.5);
+    mapCtx.lineTo(playerPoint.x, playerPoint.y + 3.0);
+    mapCtx.lineTo(playerPoint.x - 5.8, playerPoint.y + 5.5);
     mapCtx.closePath();
     mapCtx.fill();
     mapCtx.stroke();
   }
 
   mapCtx.restore();
-  mapCtx.strokeStyle = 'rgba(239,244,225,.78)';
+  mapCtx.strokeStyle = 'rgba(239,244,225,.82)';
   mapCtx.lineWidth = 2;
   mapCtx.beginPath();
-  mapCtx.arc(cx, cy, 87, 0, Math.PI * 2);
+  mapCtx.arc(cx, cy, radius, 0, Math.PI * 2);
   mapCtx.stroke();
+}
+
+function wallEndpoints(wall) {
+  if (wall.axis === 'x') {
+    return [wall.x - wall.halfX, wall.z, wall.x + wall.halfX, wall.z];
+  }
+  const ux = Math.sin(wall.angle || 0);
+  const uz = Math.cos(wall.angle || 0);
+  return [
+    wall.x - ux * wall.halfZ, wall.z - uz * wall.halfZ,
+    wall.x + ux * wall.halfZ, wall.z + uz * wall.halfZ
+  ];
 }
 
 function animate() {
