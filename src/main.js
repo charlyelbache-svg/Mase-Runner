@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 
-const ASSET = './assets/';
+// Vite copies files from assets/ to the root of dist/ for the Android bundle.
+const ASSET = import.meta.env.PROD ? './' : './assets/';
 const CELL = 9.6;
 const HALF = CELL / 2;
 const GRID_RADIUS = 12.25;
