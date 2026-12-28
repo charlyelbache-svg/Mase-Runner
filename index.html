@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#d7e8d1">
+  <title>Maze Runner — Nivel 01</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <main id="game-shell">
+    <div id="game-container" aria-label="Juego 3D de laberinto"></div>
+
+    <header class="top-hud">
+      <div class="level-card">
+        <span class="eyebrow">PRIMER NIVEL</span>
+        <strong>EL GRAN LABERINTO</strong>
+        <span class="subline">Explora · Encuentra la salida</span>
+      </div>
+      <div class="map-card">
+        <canvas id="minimap" width="180" height="180" aria-label="Minimapa"></canvas>
+        <span>MINIMAPA</span>
+      </div>
+    </header>
+
+    <div id="loading" class="loading-panel">
+      <div class="loader-ring"></div>
+      <strong>Preparando el laberinto...</strong>
+      <span id="loading-detail">Cargando personaje y animaciones</span>
+    </div>
+
+    <div id="error-panel" class="message-panel hidden">
+      <strong>No se pudieron cargar los modelos 3D</strong>
+      <span id="error-message">Comprueba que los archivos FBX estén dentro de assets/ y abre el proyecto mediante GitHub Pages o un servidor local.</span>
+    </div>
+
+    <div class="bottom-hud">
+      <div class="character-tag"><span class="status-dot"></span><span>JUGADOR</span></div>
+      <div class="controls-hint">WASD / FLECHAS · ARRASTRA A LA DERECHA PARA MIRAR</div>
+    </div>
+
+    <div id="joystick" class="joystick" aria-label="Control de movimiento">
+      <div class="joystick-ring"><div id="joystick-knob" class="joystick-knob"></div></div>
+      <span>MOVE</span>
+    </div>
+
+    <div id="touch-hint" class="touch-hint">Mueve el joystick para avanzar<br>Arrastra el lado derecho para girar la cámara</div>
+    <button id="reset-camera" class="reset-camera" type="button" title="Centrar cámara">⟳</button>
+  </main>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
