@@ -9,7 +9,7 @@ const HALF = CELL / 2;
 const GRID_RADIUS = 12.25;
 const WALL_HEIGHT = 9.2;
 const WALL_THICKNESS = 0.82;
-const PLAYER_RADIUS = 0.78;
+const PLAYER_RADIUS = 0.98;
 const PLAYER_SPEED = 6.2;
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 
@@ -33,7 +33,7 @@ let wallColliders = [];
 let wallSegments = [];
 let worldCells = [];
 let cameraYaw = 0;
-let cameraPitch = 0.28;
+let cameraPitch = 0.22;
 let cameraDragging = false;
 let previousPointer = { x: 0, y: 0 };
 let joystickPointer = null;
@@ -96,81 +96,60 @@ function initScene() {
   window.addEventListener('resize', onResize);
 }
 
-function makeWallTexture() {
-  const c = document.createElement('canvas');
-  c.width = c.height = 512;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#b7ae96';
-  ctx.fillRect(0, 0, 512, 512);
-  const rows = 6;
-  const rowH = 512 / rows;
-  for (let row = 0; row < rows; row++) {
-    const offset = row % 2 ? -54 : 0;
-    for (let x = -1; x < 6; x++) {
-      const bx = x * 112 + offset;
-      const by = row * rowH;
-      const shade = 166 + Math.floor(Math.random() * 42);
-      ctx.fillStyle = `rgb(${shade + 18},${shade + 12},${shade - 2})`;
-      ctx.fillRect(bx + 2, by + 2, 108, rowH - 4);
-      ctx.strokeStyle = 'rgba(73,67,54,.20)';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(bx + 2, by + 2, 108, rowH - 4);
-      for (let n = 0; n < 28; n++) {
-        const nx = bx + 4 + Math.random() * 102;
-        const ny = by + 4 + Math.random() * (rowH - 8);
-        ctx.fillStyle = Math.random() > .5 ? 'rgba(255,255,255,.075)' : 'rgba(74,65,48,.055)';
-        ctx.fillRect(nx, ny, 2 + Math.random() * 8, 1 + Math.random() * 3);
-      }
-    }
-  }
-  // Fine surface grain.
-  for (let i = 0; i < 16000; i++) {
-    const v = Math.random() > .5 ? 255 : 55;
-    ctx.fillStyle = `rgba(${v},${v},${v},${Math.random() * .07})`;
-    ctx.fillRect(Math.random() * 512, Math.random() * 512, 1, 1);
-  }
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 4;
-  return tex;
+function loadTiledTexture(relativePath, repeatX, repeatY, maxAnisotropy = 8) {
+  const texture = new THREE.TextureLoader().load(
+    `${ASSET}${relativePath}`,
+    undefined,
+    undefined,
+    (error) => console.error(`No se pudo cargar la textura ${relativePath}`, error)
+  );
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.wrapT = THREE.RepeatWrapping;
+  texture.repeat.set(repeatX, repeatY);
+  texture.anisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), maxAnisotropy);
+  return texture;
 }
 
-function makeGroundTexture() {
-  const c = document.createElement('canvas');
-  c.width = c.height = 512;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#9a986f';
-  ctx.fillRect(0, 0, 512, 512);
-  for (let i = 0; i < 18000; i++) {
-    const x = Math.random() * 512;
-    const y = Math.random() * 512;
-    const r = Math.random();
-    ctx.fillStyle = r > .55 ? 'rgba(61,83,47,.13)' : r > .2 ? 'rgba(203,183,128,.20)' : 'rgba(238,225,180,.16)';
-    ctx.beginPath();
-    ctx.arc(x, y, .4 + Math.random() * 2.3, 0, Math.PI * 2);
-    ctx.fill();
+function makeInPlaceClip(sourceClip) {
+  if (!sourceClip) return null;
+  const clip = sourceClip.clone();
+  let correctedTracks = 0;
+
+  // Mixamo FBX runs can contain horizontal root/hip translation. The game already
+  // moves the character through the maze, so keep the first X/Z values constant
+  // and preserve Y bobbing plus all limb rotations.
+  for (const track of clip.tracks) {
+    const trackName = track.name.toLowerCase();
+    if (!trackName.endsWith('.position') || !/(hips|root)/i.test(trackName)) continue;
+    const stride = track.getValueSize();
+    if (stride < 3) continue;
+    const values = track.values;
+    const fixedX = values[0];
+    const fixedZ = values[2];
+    for (let i = 0; i < values.length; i += stride) {
+      values[i] = fixedX;
+      values[i + 2] = fixedZ;
+    }
+    correctedTracks++;
   }
-  // A few soft grass flecks to stop the floor looking flat.
-  for (let i = 0; i < 900; i++) {
-    const x = Math.random() * 512;
-    const y = Math.random() * 512;
-    ctx.strokeStyle = 'rgba(54,82,43,.23)';
-    ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + (Math.random() - .5) * 4, y - 2 - Math.random() * 5); ctx.stroke();
+
+  if (correctedTracks) {
+    console.info(`Animación In Place: ${correctedTracks} pista(s) de desplazamiento horizontal neutralizada(s).`);
+  } else {
+    console.info('Animación sin pista horizontal de raíz; se conserva el clip original.');
   }
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(18, 18);
-  tex.anisotropy = 8;
-  return tex;
+  return clip;
 }
 
 function createWorld() {
+  const groundTexture = loadTiledTexture('textures/ground_dirt_grass.png', 22, 22);
+  const clearingTexture = groundTexture.clone();
+  clearingTexture.repeat.set(3.2, 3.2);
+
   const ground = new THREE.Mesh(
     new THREE.CircleGeometry(139, 128),
-    new THREE.MeshStandardMaterial({ map: makeGroundTexture(), roughness: 1 })
+    new THREE.MeshStandardMaterial({ map: groundTexture, roughness: 1, color: 0xffffff })
   );
   ground.rotation.x = -Math.PI / 2;
   ground.position.y = -0.04;
@@ -188,7 +167,13 @@ function createWorld() {
 
   const cells = generateMazeCells();
   worldCells = [...cells.values()];
-  const wallMaterial = new THREE.MeshStandardMaterial({ map: makeWallTexture(), roughness: .96, color: 0xffffff });
+  const wallTexture = loadTiledTexture('textures/wall_stone.png', 2, 2);
+  const wallMaterial = new THREE.MeshStandardMaterial({
+    map: wallTexture,
+    roughness: .94,
+    metalness: 0,
+    color: 0xffffff
+  });
   const wallGeo = new THREE.BoxGeometry(CELL + .16, WALL_HEIGHT, WALL_THICKNESS);
   const wallGeoRotated = new THREE.BoxGeometry(WALL_THICKNESS, WALL_HEIGHT, CELL + .16);
   const horizontalWalls = [];
@@ -233,7 +218,7 @@ function createWorld() {
   // Central start clearing: a soft grassy circle, kept free of walls by the maze generator.
   const clearing = new THREE.Mesh(
     new THREE.CircleGeometry(18.5, 72),
-    new THREE.MeshStandardMaterial({ color: 0x90a66f, roughness: 1, map: makeGroundTexture() })
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, map: clearingTexture })
   );
   clearing.rotation.x = -Math.PI / 2;
   clearing.position.y = 0.015;
@@ -318,8 +303,8 @@ async function loadCharacters() {
   ]);
 
   if (!runningFBX.children.length) throw new Error('Running.fbx no contiene un modelo 3D visible.');
-  runningClip = runningFBX.animations?.[0] || null;
-  idleClip = idleFBX.animations?.[0] || null;
+  runningClip = makeInPlaceClip(runningFBX.animations?.[0] || null);
+  idleClip = makeInPlaceClip(idleFBX.animations?.[0] || null);
   if (!runningClip) console.warn('No se encontró una animación dentro de Running.fbx.');
   if (!idleClip) console.warn('No se encontró una animación dentro de Idle.fbx.');
 
@@ -337,8 +322,14 @@ async function loadCharacters() {
   scene.add(playerRoot);
 
   playerMixer = new THREE.AnimationMixer(character);
-  if (idleClip) idleAction = playerMixer.clipAction(idleClip);
-  if (runningClip) runningAction = playerMixer.clipAction(runningClip);
+  if (idleClip) {
+    idleAction = playerMixer.clipAction(idleClip);
+    configureLoopingAction(idleAction, 1);
+  }
+  if (runningClip) {
+    runningAction = playerMixer.clipAction(runningClip);
+    configureLoopingAction(runningAction, 1.04);
+  }
   if (idleAction) { idleAction.play(); activeAction = idleAction; }
   else if (runningAction) { runningAction.play(); activeAction = runningAction; }
 
@@ -484,7 +475,7 @@ function setupControls() {
     y: (keys.has('w') || keys.has('arrowup') ? 1 : 0) - (keys.has('s') || keys.has('arrowdown') ? 1 : 0)
   });
 
-  resetCameraButton.addEventListener('click', () => { cameraYaw = 0; cameraPitch = .28; });
+  resetCameraButton.addEventListener('click', () => { cameraYaw = 0; cameraPitch = .22; });
 }
 
 function updateJoystick(event) {
@@ -518,10 +509,17 @@ function updatePlayer(delta) {
     const direction = right.multiplyScalar(ix).add(forward.multiplyScalar(iy)).normalize();
     lastMoveDirection.copy(direction);
     const distance = PLAYER_SPEED * delta;
-    const nextX = playerRoot.position.x + direction.x * distance;
-    const nextZ = playerRoot.position.z + direction.z * distance;
-    if (canOccupy(nextX, playerRoot.position.z)) playerRoot.position.x = nextX;
-    if (canOccupy(playerRoot.position.x, nextZ)) playerRoot.position.z = nextZ;
+    // Substeps prevent crossing thin wall edges during a frame spike. Resolve X
+    // and Z separately so the player can slide naturally along a wall.
+    const steps = Math.max(1, Math.ceil(distance / 0.22));
+    const stepX = direction.x * distance / steps;
+    const stepZ = direction.z * distance / steps;
+    for (let step = 0; step < steps; step++) {
+      const nextX = playerRoot.position.x + stepX;
+      if (canOccupy(nextX, playerRoot.position.z)) playerRoot.position.x = nextX;
+      const nextZ = playerRoot.position.z + stepZ;
+      if (canOccupy(playerRoot.position.x, nextZ)) playerRoot.position.z = nextZ;
+    }
     playerVisual.rotation.y = Math.atan2(direction.x, direction.z);
     switchAction(runningAction);
   } else {
@@ -542,21 +540,90 @@ function canOccupy(x, z) {
   return true;
 }
 
+function configureLoopingAction(action, timeScale = 1) {
+  action.enabled = true;
+  action.setLoop(THREE.LoopRepeat, Infinity);
+  action.clampWhenFinished = false;
+  action.timeScale = timeScale;
+  action.setEffectiveWeight(1);
+}
+
 function switchAction(next) {
   if (!next || next === activeAction) return;
-  next.reset().fadeIn(.22).play();
-  if (activeAction) activeAction.fadeOut(.22);
+  next.reset();
+  configureLoopingAction(next, next === runningAction ? 1.04 : 1);
+  next.fadeIn(.18).play();
+  if (activeAction) activeAction.fadeOut(.18);
   activeAction = next;
+}
+
+function rayBoxDistance2D(originX, originZ, dirX, dirZ, box, maxDistance) {
+  let near = 0;
+  let far = maxDistance;
+  const axes = [
+    [originX, dirX, box.minX - 0.20, box.maxX + 0.20],
+    [originZ, dirZ, box.minZ - 0.20, box.maxZ + 0.20]
+  ];
+  for (const [origin, direction, min, max] of axes) {
+    if (Math.abs(direction) < 1e-7) {
+      if (origin < min || origin > max) return null;
+      continue;
+    }
+    let t1 = (min - origin) / direction;
+    let t2 = (max - origin) / direction;
+    if (t1 > t2) [t1, t2] = [t2, t1];
+    near = Math.max(near, t1);
+    far = Math.min(far, t2);
+    if (far < near) return null;
+  }
+  return near >= 0 && near <= maxDistance ? near : null;
 }
 
 function updateCamera(delta) {
   if (!playerRoot) return;
-  const distance = 8.6;
-  const height = 3.0 + cameraPitch * 6.0;
-  const offset = new THREE.Vector3(Math.sin(cameraYaw) * distance, height, Math.cos(cameraYaw) * distance);
-  const targetPosition = playerRoot.position.clone().add(offset);
-  camera.position.lerp(targetPosition, 1 - Math.exp(-7.5 * delta));
-  camera.lookAt(playerRoot.position.x, playerRoot.position.y + 1.15, playerRoot.position.z);
+
+  // A closer over-the-shoulder view, with a slightly elevated look angle.
+  const target = new THREE.Vector3(
+    playerRoot.position.x,
+    playerRoot.position.y + 1.22,
+    playerRoot.position.z
+  );
+  const desiredDistance = 4.35;
+  const cameraHeight = 1.95 + cameraPitch * 2.0;
+  const desiredPosition = playerRoot.position.clone().add(
+    new THREE.Vector3(
+      Math.sin(cameraYaw) * desiredDistance,
+      cameraHeight,
+      Math.cos(cameraYaw) * desiredDistance
+    )
+  );
+
+  const offset = desiredPosition.clone().sub(target);
+  const horizontalLength = Math.hypot(offset.x, offset.z);
+  const dirX = offset.x / Math.max(0.001, horizontalLength);
+  const dirZ = offset.z / Math.max(0.001, horizontalLength);
+  let safeHorizontalDistance = horizontalLength;
+
+  // Keep the camera on the player's side of any wall between the player and
+  // the desired camera position. The broad-phase list is already available
+  // from the same wall geometry used by player collision.
+  for (const wall of wallColliders) {
+    const hitDistance = rayBoxDistance2D(
+      target.x, target.z, dirX, dirZ, wall, safeHorizontalDistance
+    );
+    if (hitDistance !== null && hitDistance < safeHorizontalDistance) {
+      safeHorizontalDistance = Math.max(0.42, hitDistance - 0.38);
+    }
+  }
+
+  const fraction = safeHorizontalDistance / Math.max(0.001, horizontalLength);
+  const safePosition = target.clone().add(offset.multiplyScalar(fraction));
+
+  // Move the camera inward promptly when a wall blocks its view; ease it back
+  // out when the corridor opens again.
+  const easing = 1 - Math.exp(-(safeHorizontalDistance < horizontalLength ? 20 : 9) * delta);
+  camera.position.lerp(safePosition, easing);
+  camera.lookAt(target.x, target.y, target.z);
 }
 
 function drawMinimap() {
