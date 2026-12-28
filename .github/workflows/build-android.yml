@@ -29,8 +29,11 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      # v4 no longer requests Google's removed legacy "tools" SDK package.
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
 
       - name: Install Android SDK platform
         run: |
