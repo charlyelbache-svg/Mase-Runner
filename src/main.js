@@ -1,8 +1,13 @@
 import * as THREE from 'three';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+import { makeZombieAssetPaths } from './zombie-assets.js';
 
 // Vite copies files from assets/ to the root of dist/ for the Android bundle.
 const ASSET = import.meta.env.PROD ? './' : './assets/';
+// Rutas preparadas para el enemigo. Estos FBX no se cargan todavía;
+// se activarán cuando integremos el zombi y verifiquemos sus clips.
+const ZOMBIE_ASSETS = makeZombieAssetPaths(ASSET);
+console.info('[Maze Runner] Rutas del zombi preparadas (sin cargar):', ZOMBIE_ASSETS);
 const CELL = 9.6;
 const HALF = CELL / 2;
 const GRID_RADIUS = 12.25;
