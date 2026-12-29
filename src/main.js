@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
 import { makeZombieAssetPaths } from './zombie-assets.js';
 
 // Vite copies files from assets/ to the root of dist/ for the Android bundle.
@@ -10,17 +11,34 @@ const HALF = CELL / 2;
 const GRID_RADIUS = 12.25;
 const WALL_HEIGHT = 9.2;
 const WALL_THICKNESS = 0.82;
-const PLAZA_RADIUS = 21.8;
-const PLAZA_GATE_HALF_ANGLE = 0.215;
+const PLAZA_HALF_SIZE = 21.8;
+const PLAZA_GATE_HALF_WIDTH = 4.85;
 const EXIT_CELL = { x: 0, z: -12 };
 const MAP_PADDING = 9;
-const PLAYER_RADIUS = 0.98;
-const PLAYER_SPEED = 6.2;
-const ZOMBIE_SPEED = 4.35;
-const ZOMBIE_RADIUS = 0.82;
+const PLAYER_RADIUS = 1.10;
+const PLAYER_SPEED = 6.35;
+const PLAYER_MODEL_HEIGHT = 2.30;
+const ZOMBIE_MODEL_HEIGHT = 2.34;
+const ZOMBIE_COUNT = 3;
+const ZOMBIE_MAX_HEALTH = 100;
+const ARROW_DAMAGE = 50; // Dos impactos normales para eliminar un zombi.
+const ZOMBIE_PATROL_SPEED = 1.9;
+const ZOMBIE_CHASE_SPEED = 6.0;
+const ZOMBIE_RADIUS = 0.96;
 const ZOMBIE_DETECT_DISTANCE = 43;
 const ZOMBIE_HEARING_DISTANCE = 13;
-const ZOMBIE_ATTACK_DISTANCE = 2.65;
+const ZOMBIE_ATTACK_DISTANCE = 2.85;
+const BOW_PICKUP_DISTANCE = 2.65;
+const STARTING_ARROWS = 10;
+const ARROW_SPEED = 31;
+const ARROW_MAX_DISTANCE = 72;
+const HIT_REACTION_TIME = 0.34;
+const BOW_ASSETS = Object.freeze({
+  bow: `${ASSET}bow/luk.fbx`,
+  arrow: `${ASSET}bow/strzala.fbx`,
+  quiver: `${ASSET}bow/kolczan.fbx`,
+  shooting: `${ASSET}bow/Shooting Arrow.fbx`
+});
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 
 const container = document.getElementById('game-container');
@@ -37,39 +55,41 @@ const healthValue = document.getElementById('health-value');
 const healthFill = document.getElementById('health-fill');
 const enemyStateLabel = document.getElementById('enemy-state');
 const damageFlash = document.getElementById('damage-flash');
+const actionButton = document.getElementById('action-button');
+const ammoHud = document.getElementById('ammo-hud');
+const ammoValue = document.getElementById('ammo-value');
+const aimCrosshair = document.getElementById('aim-crosshair');
 
 let scene, camera, renderer, clock;
 let playerRoot, playerMixer, runningAction, idleAction, activeAction;
 let playerVisual;
 let idleClip, runningClip;
+let shootingClip = null;
+let shootingAction = null;
+let shootingInProgress = false;
+let shootingReleasedArrow = false;
+let shootingDrawAt = 0.26;
+let shootingReleaseAt = 0.68;
+let shootingTimer = 0;
+let playerMoving = false;
 let worldCellMap = new Map();
-let zombieRoot = null;
-let zombieVisual = null;
-let zombieMixer = null;
-let zombieActions = {};
-let zombieActiveAction = null;
-let zombieFallbackParts = null;
+let zombies = [];
+let zombieModelTemplate = null;
+let zombieClips = {};
 let zombieUsesFbxModel = false;
-let zombieMode = 'idle';
-let zombieHealth = 100;
-let zombieDead = false;
-let zombieLastKnown = null;
-let zombieAlertTimer = 0;
-let zombieRepathTimer = 0;
-let zombieAttackRemaining = 0;
-let zombieAttackCooldown = 0;
-let zombieAttackImpactDone = false;
-let zombieMotionTime = 0;
-let zombieWaypoint = null;
-let zombiePathParents = new Map();
-let zombieHealthRestored = false;
-let playerHealth = 100;
-let playerInvulnerable = 0;
-let damageFlashTimer = 0;
-let playerRespawnTimer = 0;
-const exploredCells = new Set();
-const exploredWalls = new Set();
-const EXPLORE_RADIUS = CELL * 3.0;
+let bowWorld = null;
+let bowHandObject = null;
+let bowHandBone = null;
+let arrowHandBone = null;
+let heldArrowObject = null;
+let quiverObject = null;
+let arrowTemplate = null;
+let arrowLocalForward = new THREE.Vector3(0, 0, 1);
+let bowPickedUp = false;
+let arrowsRemaining = STARTING_ARROWS;
+let bowPickupMarker = null;
+let projectiles = [];
+let arrowPickupDistance = Infinity;
 let wallColliders = [];
 let wallSegments = [];
 let worldCells = [];
@@ -85,10 +105,18 @@ let lastMoveDirection = new THREE.Vector3(0, 0, -1);
 let elapsed = 0;
 let mapTimer = 0;
 let loaded = false;
+let playerHealth = 100;
+let playerInvulnerable = 0;
+let damageFlashTimer = 0;
+let playerRespawnTimer = 0;
+const exploredCells = new Set();
+const exploredWalls = new Set();
+const EXPLORE_RADIUS = CELL * 3.0;
 
 initScene();
 createWorld();
 setupControls();
+setupWeaponButton();
 loadCharacters().then(() => {
   loadingPanel.classList.add('hidden');
   loaded = true;
@@ -287,12 +315,12 @@ function createWorld() {
     addWallInstances(wallGeoRotated, batch.vertical, wallMaterials[index], false);
   });
 
-  // Circular plaza wall uses the original stone, while the adjoining maze walls
-  // are clipped to the same radius so both the meshes and colliders meet it.
-  addCircularPlazaWall(wallMaterials[0]);
+  // The central starting area is a square courtyard. Its wall mesh and collision
+  // boxes share the exact same four edges, including the two side entrances.
+  addSquarePlazaWall(wallMaterials[0]);
 
   const clearing = new THREE.Mesh(
-    new THREE.CircleGeometry(18.5, 72),
+    new THREE.PlaneGeometry(PLAZA_HALF_SIZE * 2, PLAZA_HALF_SIZE * 2),
     new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, map: clearingTexture })
   );
   clearing.rotation.x = -Math.PI / 2;
@@ -301,7 +329,7 @@ function createWorld() {
   scene.add(clearing);
 
   const marker = new THREE.Mesh(
-    new THREE.CylinderGeometry(1.25, 1.45, .28, 16),
+    new THREE.BoxGeometry(2.55, .28, 2.55),
     new THREE.MeshStandardMaterial({ color: 0xd4c49a, roughness: .9 })
   );
   marker.position.set(0, .14, 0);
@@ -309,7 +337,7 @@ function createWorld() {
   marker.receiveShadow = true;
   scene.add(marker);
   const markerTop = new THREE.Mesh(
-    new THREE.CylinderGeometry(.82, .82, .06, 16),
+    new THREE.BoxGeometry(1.72, .06, 1.72),
     new THREE.MeshStandardMaterial({ color: 0x57774b, roughness: .8 })
   );
   markerTop.position.set(0, .31, 0);
@@ -348,13 +376,15 @@ function clipWallToPlaza(x, z, horizontal) {
   const start = (horizontal ? x : z) - halfLength;
   const end = (horizontal ? x : z) + halfLength;
   const intervals = [];
+  const half = PLAZA_HALF_SIZE;
 
-  if (Math.abs(fixed) >= PLAZA_RADIUS) {
+  // A segment whose fixed coordinate lies inside the square is clipped away
+  // from the central courtyard, leaving only the parts outside its boundary.
+  if (Math.abs(fixed) >= half) {
     intervals.push([start, end]);
   } else {
-    const inner = Math.sqrt(Math.max(0, PLAZA_RADIUS * PLAZA_RADIUS - fixed * fixed));
-    if (start < -inner) intervals.push([start, Math.min(end, -inner)]);
-    if (end > inner) intervals.push([Math.max(start, inner), end]);
+    if (start < -half) intervals.push([start, Math.min(end, -half)]);
+    if (end > half) intervals.push([Math.max(start, half), end]);
   }
 
   return intervals
@@ -560,61 +590,43 @@ function createExitGate(stoneMaterial) {
 function key(x, z) { return `${x},${z}`; }
 
 
-function addCircularPlazaWall(material) {
-  const radius = PLAZA_RADIUS;
-  const segments = 128;
-  const segmentLength = (Math.PI * 2 * radius) / segments;
-  const openingHalfAngle = PLAZA_GATE_HALF_ANGLE;
-  const geometry = new THREE.BoxGeometry(WALL_THICKNESS, WALL_HEIGHT, 1);
-  const instances = [];
+function addSquarePlazaWall(material) {
+  const half = PLAZA_HALF_SIZE;
+  const gate = PLAZA_GATE_HALF_WIDTH;
+  const segments = [];
+  // North and south walls are continuous.
+  segments.push({ x: 0, z: -half, horizontal: true, length: half * 2 });
+  segments.push({ x: 0, z: half, horizontal: true, length: half * 2 });
+  // East and west walls leave one wide, physical entrance each.
+  for (const x of [-half, half]) {
+    segments.push({ x, z: (-half - gate) / 2, horizontal: false, length: half - gate });
+    segments.push({ x, z: (half + gate) / 2, horizontal: false, length: half - gate });
+  }
 
-  for (let i = 0; i < segments; i++) {
-    const angle = (i + 0.5) * Math.PI * 2 / segments;
-    const normalized = normalizeAngle(angle);
-    const atEastGate = Math.abs(normalized) < openingHalfAngle;
-    const atWestGate = Math.abs(Math.abs(normalized) - Math.PI) < openingHalfAngle;
-    if (atEastGate || atWestGate) continue;
+  for (const segment of segments) {
+    const horizontal = segment.horizontal;
+    const halfX = horizontal ? segment.length / 2 : WALL_THICKNESS / 2;
+    const halfZ = horizontal ? WALL_THICKNESS / 2 : segment.length / 2;
+    const geometry = new THREE.BoxGeometry(
+      horizontal ? segment.length : WALL_THICKNESS,
+      WALL_HEIGHT,
+      horizontal ? WALL_THICKNESS : segment.length
+    );
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(segment.x, WALL_HEIGHT / 2, segment.z);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    scene.add(mesh);
 
-    const rotationY = -angle;
-    const x = Math.cos(angle) * radius;
-    const z = Math.sin(angle) * radius;
-    const length = segmentLength + 0.12;
-    instances.push({ x, z, rotationY, length });
     wallColliders.push({
-      minX: -WALL_THICKNESS / 2,
-      maxX: WALL_THICKNESS / 2,
-      minZ: -length / 2,
-      maxZ: length / 2,
-      x, z, angle: rotationY
+      minX: -halfX, maxX: halfX, minZ: -halfZ, maxZ: halfZ,
+      x: segment.x, z: segment.z, angle: 0
     });
     wallSegments.push({
-      x, z, halfX: WALL_THICKNESS / 2, halfZ: length / 2,
-      angle: rotationY, axis: 'z', circular: true
+      x: segment.x, z: segment.z, halfX, halfZ,
+      angle: 0, axis: horizontal ? 'x' : 'z', squarePlaza: true
     });
   }
-
-  const mesh = new THREE.InstancedMesh(geometry, material, instances.length);
-  const dummy = new THREE.Object3D();
-  for (let i = 0; i < instances.length; i++) {
-    const item = instances[i];
-    dummy.position.set(item.x, WALL_HEIGHT / 2, item.z);
-    dummy.rotation.set(0, item.rotationY, 0);
-    dummy.scale.set(1, 1, item.length);
-    dummy.updateMatrix();
-    mesh.setMatrixAt(i, dummy.matrix);
-  }
-  mesh.instanceMatrix.needsUpdate = true;
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  mesh.computeBoundingSphere();
-  scene.add(mesh);
-}
-
-function normalizeAngle(angle) {
-  let a = angle;
-  while (a > Math.PI) a -= Math.PI * 2;
-  while (a < -Math.PI) a += Math.PI * 2;
-  return a;
 }
 
 function generateMazeCells() {
@@ -683,7 +695,7 @@ async function loadCharacters() {
   // T-Pose.fbx is the new Swat body. Running/Idle are used only as animation clips;
   // all three exports use Mixamo bone names, allowing the clips to drive this skeleton.
   const character = swatFBX;
-  prepareCharacterModel(character, 1.92);
+  prepareCharacterModel(character, PLAYER_MODEL_HEIGHT);
 
   playerRoot = new THREE.Group();
   playerRoot.position.set(0, 0, 0);
@@ -706,7 +718,8 @@ async function loadCharacters() {
   else if (runningAction) { runningAction.play(); activeAction = runningAction; }
 
   revealNearbyWorld();
-  await loadZombie(loader, runningClip);
+  await loadWeaponAssets(loader);
+  await loadZombies(loader, runningClip);
 }
 
 
@@ -717,8 +730,8 @@ const ZOMBIE_NAV_DIRECTIONS = [
   { dx: -1, dz: 0, wall: 'W' }
 ];
 
-async function loadZombie(loader, sharedRunningClip) {
-  loadingDetail.textContent = 'Preparando el enemigo de prueba';
+async function loadZombies(loader, sharedRunningClip) {
+  loadingDetail.textContent = 'Preparando los tres zombis';
   const [modelResult, idleClip, walkClip, attackClip, dyingClip] = await Promise.all([
     loader.loadAsync(ZOMBIE_ASSETS.model).then(value => ({ value })).catch(error => ({ error })),
     loadOptionalClip(loader, ZOMBIE_ASSETS.idle),
@@ -727,43 +740,112 @@ async function loadZombie(loader, sharedRunningClip) {
     loadOptionalClip(loader, ZOMBIE_ASSETS.dying)
   ]);
 
-  zombieRoot = new THREE.Group();
-  const spawn = findFarthestMazeCell(0, 0);
-  zombieRoot.position.set(spawn.x * CELL, 0, spawn.z * CELL);
-  zombieVisual = new THREE.Group();
-  zombieVisual.rotation.y = Math.PI; // Orientación inicial igual que Swat.
-  zombieRoot.add(zombieVisual);
-  scene.add(zombieRoot);
-
-  if (modelResult.value) {
-    const model = modelResult.value;
-    prepareCharacterModel(model, 1.95);
-    zombieVisual.add(model);
-    zombieUsesFbxModel = true;
-    zombieMixer = new THREE.AnimationMixer(model);
-    const clips = {
-      idle: idleClip,
-      walk: walkClip,
-      run: sharedRunningClip,
-      attack: attackClip,
-      dying: dyingClip
-    };
-    for (const [name, clip] of Object.entries(clips)) {
-      if (!clip) continue;
-      zombieActions[name] = zombieMixer.clipAction(clip);
-    }
-    setZombieAction('idle');
-    console.info('[Maze Runner] Modelo FBX del zombi cargado. Animaciones disponibles:', Object.keys(zombieActions));
+  zombieModelTemplate = modelResult.value || null;
+  zombieUsesFbxModel = Boolean(zombieModelTemplate);
+  zombieClips = { idle: idleClip, walk: walkClip, run: sharedRunningClip, attack: attackClip, dying: dyingClip };
+  if (zombieModelTemplate) {
+    prepareCharacterModel(zombieModelTemplate, ZOMBIE_MODEL_HEIGHT);
+    console.info('[Maze Runner] Modelo FBX del zombi listo para tres esqueletos independientes.');
   } else {
-    // Temporary stand-in so the AI and the red minimap marker can be tested
-    // before the zombie FBX files are copied into assets/zombie/.
-    zombieFallbackParts = createZombieTestPlaceholder(zombieVisual);
-    console.warn('[Maze Runner] No se encontró Zombie_Model.fbx; se usa un zombi provisional.', modelResult.error);
-    setZombieStatus('ZOMBI: PROBANDO IA');
+    console.warn('[Maze Runner] No se encontró Zombie_Model.fbx; se mostrarán tres zombis provisionales.', modelResult.error);
   }
 
-  zombieRoot.visible = true;
+  const spawns = findSeparatedZombieSpawns(ZOMBIE_COUNT);
+  for (let index = 0; index < ZOMBIE_COUNT; index++) {
+    const cell = spawns[index] || findFarthestMazeCell(index * 2, 0);
+    const root = new THREE.Group();
+    root.position.set(cell.x * CELL, 0, cell.z * CELL);
+    const visual = new THREE.Group();
+    visual.rotation.y = Math.PI;
+    root.add(visual);
+    scene.add(root);
+
+    const zombie = {
+      id: index + 1,
+      root, visual,
+      model: null,
+      mixer: null,
+      actions: {},
+      activeAction: null,
+      actionName: '',
+      fallbackParts: null,
+      health: ZOMBIE_MAX_HEALTH,
+      dead: false,
+      mode: 'patrol',
+      lastKnown: null,
+      alertTimer: 0,
+      repathTimer: 0,
+      attackRemaining: 0,
+      attackCooldown: 0.4 + index * 0.24,
+      attackImpactDone: false,
+      patrolWaypoint: null,
+      previousPatrolKey: null,
+      patrolPause: 0,
+      hitTimer: 0,
+      motionTime: index * 1.7,
+      hitLean: 0,
+      healthCanvas: null,
+      healthContext: null,
+      healthTexture: null,
+      healthSprite: null,
+      torsoBone: null
+    };
+
+    if (zombieModelTemplate) {
+      const model = cloneSkeleton(zombieModelTemplate);
+      visual.add(model);
+      zombie.model = model;
+      zombie.mixer = new THREE.AnimationMixer(model);
+      for (const [name, clip] of Object.entries(zombieClips)) {
+        if (clip) zombie.actions[name] = zombie.mixer.clipAction(clip);
+      }
+      zombie.torsoBone = findBone(model, /spine2|spine1|spine/i);
+    } else {
+      zombie.fallbackParts = createZombieTestPlaceholder(visual);
+    }
+
+    zombie.healthSprite = createZombieHealthBar(zombie);
+    root.visible = true;
+    zombies.push(zombie);
+    setZombieAction(zombie, 'idle');
+  }
   updatePlayerStatus(0);
+  setZombieStatus('ZOMBIS: PATRULLANDO');
+}
+
+function findSeparatedZombieSpawns(count) {
+  const start = worldCellMap.get(key(0, 0));
+  if (!start) return [];
+  const queue = [{ cell: start, distance: 0 }];
+  const visited = new Set([key(start.x, start.z)]);
+  const candidates = [];
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i];
+    const outside = Math.max(Math.abs(item.cell.x * CELL), Math.abs(item.cell.z * CELL)) > PLAZA_HALF_SIZE + CELL * .4;
+    if (outside) candidates.push({ ...item.cell, distance: item.distance });
+    for (const next of getMazeNeighbors(item.cell)) {
+      const nextKey = key(next.x, next.z);
+      if (visited.has(nextKey)) continue;
+      visited.add(nextKey);
+      queue.push({ cell: next, distance: item.distance + 1 });
+    }
+  }
+  const chosen = [];
+  while (chosen.length < count && candidates.length) {
+    let bestIndex = 0;
+    let bestScore = -Infinity;
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      const spread = chosen.length
+        ? Math.min(...chosen.map(other => Math.hypot(candidate.x - other.x, candidate.z - other.z)))
+        : 0;
+      const score = chosen.length ? spread * 4 + candidate.distance * .02 : candidate.distance;
+      if (score > bestScore) { bestScore = score; bestIndex = i; }
+    }
+    const selected = candidates.splice(bestIndex, 1)[0];
+    chosen.push({ x: selected.x, z: selected.z });
+  }
+  return chosen;
 }
 
 async function loadOptionalClip(loader, path) {
@@ -778,79 +860,636 @@ async function loadOptionalClip(loader, path) {
   }
 }
 
+function findBone(object, expression) {
+  let found = null;
+  object.traverse((node) => {
+    if (!found && node.isBone && expression.test(node.name)) found = node;
+  });
+  return found;
+}
+
 function createZombieTestPlaceholder(parent) {
   const skin = new THREE.MeshStandardMaterial({ color: 0x58734a, roughness: 0.94 });
   const skinDark = new THREE.MeshStandardMaterial({ color: 0x354a31, roughness: 1 });
   const raggedCloth = new THREE.MeshStandardMaterial({ color: 0x463c32, roughness: 1 });
   const eye = new THREE.MeshStandardMaterial({ color: 0xd8c48a, emissive: 0x6e291e, emissiveIntensity: 0.7, roughness: 0.4 });
   const parts = {};
-
   const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.34, 0.72, 4, 8), raggedCloth);
-  torso.position.set(0, 1.08, 0);
-  torso.rotation.x = -0.10;
-  torso.castShadow = true;
-  parent.add(torso);
-  parts.torso = torso;
-
+  torso.position.set(0, 1.08, 0); torso.rotation.x = -0.10; torso.castShadow = true; parent.add(torso); parts.torso = torso;
   const head = new THREE.Mesh(new THREE.SphereGeometry(0.34, 14, 12), skin);
-  head.position.set(0, 1.82, -0.04);
-  head.scale.set(0.95, 1.08, 0.94);
-  head.castShadow = true;
-  parent.add(head);
-  parts.head = head;
-
+  head.position.set(0, 1.82, -0.04); head.scale.set(0.95, 1.08, 0.94); head.castShadow = true; parent.add(head); parts.head = head;
   const jaw = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.12, 0.24), skinDark);
-  jaw.position.set(0, 1.61, 0.18);
-  parent.add(jaw);
-
+  jaw.position.set(0, 1.61, 0.18); parent.add(jaw);
   for (const side of [-1, 1]) {
     const eyeMesh = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), eye);
-    eyeMesh.position.set(side * 0.13, 1.87, 0.335);
-    parent.add(eyeMesh);
-
-    const armPivot = new THREE.Group();
-    armPivot.position.set(side * 0.43, 1.39, -0.01);
+    eyeMesh.position.set(side * 0.13, 1.87, 0.335); parent.add(eyeMesh);
+    const armPivot = new THREE.Group(); armPivot.position.set(side * 0.43, 1.39, -0.01);
     const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.13, 0.57, 4, 7), skin);
-    arm.position.set(0, -0.34, -0.015);
-    arm.rotation.x = -0.24;
-    arm.castShadow = true;
-    armPivot.add(arm);
-    parent.add(armPivot);
+    arm.position.set(0, -0.34, -0.015); arm.rotation.x = -0.24; arm.castShadow = true; armPivot.add(arm); parent.add(armPivot);
     parts[side < 0 ? 'leftArm' : 'rightArm'] = armPivot;
-
-    const legPivot = new THREE.Group();
-    legPivot.position.set(side * 0.17, 0.62, 0.015);
+    const legPivot = new THREE.Group(); legPivot.position.set(side * 0.17, 0.62, 0.015);
     const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.15, 0.54, 4, 7), skinDark);
-    leg.position.y = -0.29;
-    leg.castShadow = true;
-    legPivot.add(leg);
-    parent.add(legPivot);
+    leg.position.y = -0.29; leg.castShadow = true; legPivot.add(leg); parent.add(legPivot);
     parts[side < 0 ? 'leftLeg' : 'rightLeg'] = legPivot;
   }
-
   const shoulderTear = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.10, 0.40), skinDark);
-  shoulderTear.position.set(-0.24, 1.42, -0.02);
-  shoulderTear.rotation.z = -0.28;
-  parent.add(shoulderTear);
+  shoulderTear.position.set(-0.24, 1.42, -0.02); shoulderTear.rotation.z = -0.28; parent.add(shoulderTear);
   return parts;
+}
+
+function createZombieHealthBar(zombie) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256; canvas.height = 64;
+  const context = canvas.getContext('2d');
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const material = new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: true, depthWrite: false });
+  const sprite = new THREE.Sprite(material);
+  sprite.position.set(0, ZOMBIE_MODEL_HEIGHT + 0.28, 0);
+  sprite.scale.set(1.9, 0.48, 1);
+  zombie.root.add(sprite);
+  zombie.healthCanvas = canvas; zombie.healthContext = context; zombie.healthTexture = texture; zombie.healthSprite = sprite;
+  drawZombieHealthBar(zombie);
+  return sprite;
+}
+
+function drawZombieHealthBar(zombie) {
+  const ctx = zombie.healthContext;
+  if (!ctx) return;
+  const w = zombie.healthCanvas.width, h = zombie.healthCanvas.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = 'rgba(9,13,12,.88)';
+  roundedRect(ctx, 4, 5, w - 8, h - 10, 13); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.9)';
+  ctx.font = 'bold 21px Arial'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(`ZOMBI ${zombie.id}`, 17, 22);
+  ctx.fillStyle = 'rgba(0,0,0,.65)';
+  roundedRect(ctx, 15, 37, w - 30, 15, 6); ctx.fill();
+  const ratio = Math.max(0, zombie.health / ZOMBIE_MAX_HEALTH);
+  ctx.fillStyle = ratio > .5 ? '#91d36b' : ratio > .25 ? '#e4b64f' : '#e45f4d';
+  if (ratio > 0) { roundedRect(ctx, 15, 37, (w - 30) * ratio, 15, 6); ctx.fill(); }
+  zombie.healthTexture.needsUpdate = true;
+  zombie.healthSprite.visible = !zombie.dead || zombie.health > 0;
+}
+
+function roundedRect(ctx, x, y, width, height, radius) {
+  const r = Math.min(radius, width / 2, height / 2);
+  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + width, y, x + width, y + height, r);
+  ctx.arcTo(x + width, y + height, x, y + height, r); ctx.arcTo(x, y + height, x, y, r);
+  ctx.arcTo(x, y, x + width, y, r); ctx.closePath();
+}
+
+function setZombieAction(zombie, name) {
+  const fallbackName = name === 'run' && !zombie.actions.run ? 'walk' : name;
+  const next = zombie.actions[fallbackName];
+  if (!next) { zombie.mode = name; return; }
+  if (zombie.activeAction === next && zombie.actionName === fallbackName) return;
+  next.enabled = true; next.paused = false; next.reset(); next.setEffectiveWeight(1);
+  if (name === 'attack' || name === 'dying') {
+    next.setLoop(THREE.LoopOnce, 1); next.clampWhenFinished = true;
+    next.timeScale = name === 'attack' ? 1.0 : 0.9;
+  } else {
+    next.setLoop(THREE.LoopRepeat, Infinity); next.clampWhenFinished = false;
+    next.timeScale = name === 'run' ? 1.0 : 0.9;
+  }
+  next.fadeIn(0.13).play();
+  if (zombie.activeAction && zombie.activeAction !== next) zombie.activeAction.fadeOut(0.13);
+  zombie.activeAction = next; zombie.actionName = fallbackName;
+}
+
+function animateZombiePlaceholder(zombie, delta) {
+  const parts = zombie.fallbackParts;
+  if (!parts) return;
+  zombie.motionTime += delta * (zombie.mode === 'chase' ? 8.5 : zombie.mode === 'patrol' ? 4.2 : 2.1);
+  const stride = (zombie.mode === 'chase' ? 0.60 : zombie.mode === 'patrol' ? 0.34 : 0.05) * Math.sin(zombie.motionTime);
+  const lean = zombie.mode === 'attack' ? 0.18 : 0;
+  if (parts.leftArm) parts.leftArm.rotation.x = -0.28 + stride * 0.82 - lean;
+  if (parts.rightArm) parts.rightArm.rotation.x = -0.28 - stride * 0.82 - lean;
+  if (parts.leftLeg) parts.leftLeg.rotation.x = -stride * 0.72;
+  if (parts.rightLeg) parts.rightLeg.rotation.x = stride * 0.72;
+  if (parts.head) parts.head.rotation.z = Math.sin(zombie.motionTime * 0.6) * 0.035;
+  if (parts.torso) { parts.torso.position.y = 1.08 + Math.abs(stride) * 0.045; parts.torso.rotation.x = -0.10 - lean; }
+}
+
+function getZombiePatrolWaypoint(zombie) {
+  const cx = Math.round(zombie.root.position.x / CELL);
+  const cz = Math.round(zombie.root.position.z / CELL);
+  const cell = worldCellMap.get(key(cx, cz)) || worldCellMap.get(key(0, 0));
+  const neighbors = getMazeNeighbors(cell);
+  if (!neighbors.length) return { x: cell.x * CELL, z: cell.z * CELL };
+  let options = neighbors.filter(next => key(next.x, next.z) !== zombie.previousPatrolKey);
+  if (!options.length) options = neighbors;
+  const chosen = options[Math.floor(Math.random() * options.length)];
+  zombie.previousPatrolKey = key(cell.x, cell.z);
+  return { x: chosen.x * CELL, z: chosen.z * CELL };
+}
+
+function updateZombies(delta) {
+  if (!playerRoot) return;
+  let nearestStatus = 'ZOMBIS: PATRULLANDO';
+  let nearestDistance = Infinity;
+  for (const zombie of zombies) {
+    if (zombie.dead) {
+      zombie.healthSprite.quaternion.copy(camera.quaternion);
+      continue;
+    }
+    const dx = playerRoot.position.x - zombie.root.position.x;
+    const dz = playerRoot.position.z - zombie.root.position.z;
+    const distance = Math.hypot(dx, dz);
+    const hasSight = distance <= ZOMBIE_DETECT_DISTANCE && hasClearSightBetween(
+      zombie.root.position.x, zombie.root.position.z, playerRoot.position.x, playerRoot.position.z
+    );
+    // Hearing also counts as detection: nearby zombies switch to a run, not a walk.
+    const sensedPlayer = hasSight || distance <= ZOMBIE_HEARING_DISTANCE;
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearestStatus = hasSight ? 'ZOMBI: TE DETECTÓ' : distance <= ZOMBIE_HEARING_DISTANCE ? 'ZOMBI: TE SINTIÓ' : zombie.mode === 'patrol' ? 'ZOMBI: PATRULLANDO' : 'ZOMBI: BUSCANDO';
+    }
+    zombie.attackCooldown = Math.max(0, zombie.attackCooldown - delta);
+
+    if (sensedPlayer) {
+      zombie.lastKnown = { x: playerRoot.position.x, z: playerRoot.position.z };
+      zombie.alertTimer = 8.5;
+    } else {
+      zombie.alertTimer = Math.max(0, zombie.alertTimer - delta);
+    }
+
+    if (zombie.hitTimer > 0) {
+      zombie.hitTimer = Math.max(0, zombie.hitTimer - delta);
+      zombie.hitLean = zombie.hitTimer / HIT_REACTION_TIME;
+      zombie.visual.rotation.x = -0.22 * zombie.hitLean;
+      if (zombie.hitTimer <= 0) {
+        zombie.visual.rotation.x = 0;
+        zombie.mode = zombie.alertTimer > 0 ? 'chase' : 'patrol';
+        setZombieAction(zombie, zombie.mode === 'chase' ? 'run' : 'walk');
+      }
+      animateZombiePlaceholder(zombie, delta);
+      zombie.healthSprite.quaternion.copy(camera.quaternion);
+      continue;
+    }
+
+    if (zombie.attackRemaining > 0) {
+      const previous = zombie.attackRemaining;
+      zombie.attackRemaining = Math.max(0, zombie.attackRemaining - delta);
+      if (!zombie.attackImpactDone && previous > 0.42 && zombie.attackRemaining <= 0.42) {
+        const currentDistance = Math.hypot(
+          playerRoot.position.x - zombie.root.position.x,
+          playerRoot.position.z - zombie.root.position.z
+        );
+        if (currentDistance <= ZOMBIE_ATTACK_DISTANCE + .35 && hasClearSightBetween(
+          zombie.root.position.x, zombie.root.position.z, playerRoot.position.x, playerRoot.position.z
+        )) applyPlayerDamage(18);
+        zombie.attackImpactDone = true;
+      }
+      if (zombie.attackRemaining <= 0) {
+        zombie.mode = zombie.alertTimer > 0 ? 'chase' : 'patrol';
+        setZombieAction(zombie, zombie.mode === 'chase' ? 'run' : 'walk');
+      }
+      animateZombiePlaceholder(zombie, delta);
+      zombie.healthSprite.quaternion.copy(camera.quaternion);
+      continue;
+    }
+
+    if (zombie.alertTimer > 0) {
+      const currentTarget = sensedPlayer
+        ? { x: playerRoot.position.x, z: playerRoot.position.z }
+        : zombie.lastKnown;
+      if (currentTarget) {
+        zombie.repathTimer -= delta;
+        if (zombie.repathTimer <= 0) {
+          zombie.pathParents = makePathParentsFromPlayer(currentTarget.x, currentTarget.z);
+          zombie.repathTimer = 0.38;
+        }
+        const cx = Math.round(zombie.root.position.x / CELL);
+        const cz = Math.round(zombie.root.position.z / CELL);
+        const nextKey = zombie.pathParents?.get(key(cx, cz));
+        let target = currentTarget;
+        if (nextKey) {
+          const [nx, nz] = nextKey.split(',').map(Number);
+          target = { x: nx * CELL, z: nz * CELL };
+        }
+        const chaseSpeed = sensedPlayer ? ZOMBIE_CHASE_SPEED : ZOMBIE_CHASE_SPEED * .72;
+        moveZombieToward(zombie, target.x, target.z, delta, chaseSpeed);
+      }
+      if (distance <= ZOMBIE_ATTACK_DISTANCE && hasSight && zombie.attackCooldown <= 0) {
+        zombie.attackRemaining = 0.92;
+        zombie.attackCooldown = 1.22;
+        zombie.attackImpactDone = false;
+        setZombieAction(zombie, 'attack');
+      } else {
+        setZombieAction(zombie, sensedPlayer ? 'run' : 'walk');
+      }
+      zombie.mode = sensedPlayer ? 'chase' : 'search';
+    } else {
+      zombie.patrolPause = Math.max(0, zombie.patrolPause - delta);
+      if (!zombie.patrolWaypoint || Math.hypot(
+        zombie.patrolWaypoint.x - zombie.root.position.x,
+        zombie.patrolWaypoint.z - zombie.root.position.z
+      ) < 0.82) {
+        if (zombie.patrolPause <= 0) {
+          zombie.patrolWaypoint = getZombiePatrolWaypoint(zombie);
+          zombie.patrolPause = 0.16 + Math.random() * .38;
+        }
+      }
+      if (zombie.patrolWaypoint) moveZombieToward(zombie, zombie.patrolWaypoint.x, zombie.patrolWaypoint.z, delta, ZOMBIE_PATROL_SPEED);
+      setZombieAction(zombie, 'walk');
+      zombie.mode = 'patrol';
+    }
+    animateZombiePlaceholder(zombie, delta);
+    zombie.healthSprite.quaternion.copy(camera.quaternion);
+  }
+  setZombieStatus(nearestStatus);
+}
+
+function moveZombieToward(zombie, targetX, targetZ, delta, speed) {
+  const dx = targetX - zombie.root.position.x;
+  const dz = targetZ - zombie.root.position.z;
+  const distance = Math.hypot(dx, dz);
+  if (distance < 0.001) return 0;
+  const directionX = dx / distance;
+  const directionZ = dz / distance;
+  zombie.visual.rotation.y = Math.atan2(directionX, directionZ);
+  const travel = Math.min(distance, speed * delta);
+  const steps = Math.max(1, Math.ceil(travel / 0.18));
+  const stepX = directionX * travel / steps;
+  const stepZ = directionZ * travel / steps;
+  for (let i = 0; i < steps; i++) {
+    const nextX = zombie.root.position.x + stepX;
+    if (canOccupy(nextX, zombie.root.position.z, ZOMBIE_RADIUS)) zombie.root.position.x = nextX;
+    const nextZ = zombie.root.position.z + stepZ;
+    if (canOccupy(zombie.root.position.x, nextZ, ZOMBIE_RADIUS)) zombie.root.position.z = nextZ;
+  }
+  return Math.hypot(targetX - zombie.root.position.x, targetZ - zombie.root.position.z);
+}
+
+function damageZombieInstance(zombie, amount = ARROW_DAMAGE, arrowObject = null) {
+  if (!zombie || zombie.dead || !Number.isFinite(amount) || amount <= 0) return false;
+  zombie.health = Math.max(0, zombie.health - amount);
+  drawZombieHealthBar(zombie);
+  if (arrowObject) stickArrowToZombie(zombie, arrowObject);
+  if (zombie.health <= 0) {
+    zombie.dead = true;
+    zombie.alertTimer = 0; zombie.attackRemaining = 0; zombie.hitTimer = 0;
+    zombie.mode = 'dead';
+    setZombieAction(zombie, 'dying');
+  } else {
+    // Freeze movement on the exact impact frame and recoil briefly. If a hurt
+    // clip is added later it can replace this compact procedural reaction.
+    zombie.hitTimer = HIT_REACTION_TIME;
+    zombie.hitLean = 1;
+    zombie.mode = 'hit';
+    zombie.actionName = 'hit';
+    zombie.visual.rotation.x = -0.22;
+    if (zombie.activeAction) zombie.activeAction.paused = true;
+  }
+  return true;
+}
+
+function stickArrowToZombie(zombie, arrowObject) {
+  zombie.root.updateMatrixWorld(true);
+  const impactPoint = arrowObject.position.clone();
+  let attachment = zombie.torsoBone || zombie.root;
+  if (zombie.model) {
+    let bestDistance = Infinity;
+    zombie.model.traverse((node) => {
+      if (!node.isBone) return;
+      const worldPosition = node.getWorldPosition(new THREE.Vector3());
+      const distance = worldPosition.distanceToSquared(impactPoint);
+      if (distance < bestDistance) { bestDistance = distance; attachment = node; }
+    });
+  }
+  attachment.attach(arrowObject);
+  arrowObject.userData.stuckToZombie = zombie.id;
+}
+
+function hasClearSightBetween(fromX, fromZ, toX, toZ) {
+  const dx = toX - fromX;
+  const dz = toZ - fromZ;
+  const distance = Math.hypot(dx, dz);
+  if (distance < 0.001) return true;
+  const dirX = dx / distance;
+  const dirZ = dz / distance;
+  const maxDistance = Math.max(0, distance - 0.65);
+  for (const wall of wallColliders) {
+    const hit = rayBoxDistance2D(fromX, fromZ, dirX, dirZ, wall, maxDistance);
+    if (hit !== null && hit < maxDistance) return false;
+  }
+  return true;
+}
+
+function applyPlayerDamage(amount) {
+  if (playerInvulnerable > 0 || playerRespawnTimer > 0) return;
+  playerHealth = Math.max(0, playerHealth - amount);
+  playerInvulnerable = 0.72;
+  damageFlashTimer = 0.24;
+  damageFlash?.classList.add('active');
+  updateHealthHud();
+  setZombieStatus('¡UN ZOMBI TE GOLPEÓ!');
+  if (playerHealth <= 0) {
+    playerRespawnTimer = 0.85;
+    playerRoot.position.set(0, 0, 0);
+    playerHealth = 100;
+    updateHealthHud();
+  }
+}
+
+function updatePlayerStatus(delta) {
+  playerInvulnerable = Math.max(0, playerInvulnerable - delta);
+  if (damageFlashTimer > 0) {
+    damageFlashTimer = Math.max(0, damageFlashTimer - delta);
+    if (damageFlashTimer === 0) damageFlash?.classList.remove('active');
+  }
+  if (playerRespawnTimer > 0) playerRespawnTimer = Math.max(0, playerRespawnTimer - delta);
+}
+
+function updateHealthHud() {
+  if (healthValue) healthValue.textContent = String(Math.round(playerHealth));
+  if (healthFill) healthFill.style.width = `${Math.max(0, playerHealth)}%`;
+}
+
+function setZombieStatus(text) {
+  if (enemyStateLabel && enemyStateLabel.textContent !== text) enemyStateLabel.textContent = text;
+}
+
+// Compatibility hook for quick browser tests: damageZombie(50, 1) hits zombie #1.
+window.damageZombie = function damageZombie(amount = ARROW_DAMAGE, zombieNumber = 1) {
+  const zombie = zombies.find(item => item.id === zombieNumber);
+  return damageZombieInstance(zombie, amount);
+};
+
+async function loadWeaponAssets(loader) {
+  loadingDetail.textContent = 'Cargando arco y flechas';
+  const [bowResult, arrowResult, quiverResult, shootingResult] = await Promise.all([
+    loader.loadAsync(BOW_ASSETS.bow).then(value => ({ value })).catch(error => ({ error })),
+    loader.loadAsync(BOW_ASSETS.arrow).then(value => ({ value })).catch(error => ({ error })),
+    loader.loadAsync(BOW_ASSETS.quiver).then(value => ({ value })).catch(error => ({ error })),
+    loader.loadAsync(BOW_ASSETS.shooting).then(value => ({ value })).catch(error => ({ error }))
+  ]);
+  if (!bowResult.value || !arrowResult.value || !shootingResult.value?.animations?.[0]) {
+    console.warn('[Maze Runner] Falta algún archivo del arco. Se conservará el juego y el botón no se activará hasta cargar los recursos.');
+  }
+  if (bowResult.value) { bowWorld = bowResult.value; normalizeProp(bowWorld, 1.18); }
+  if (arrowResult.value) { arrowTemplate = arrowResult.value; arrowLocalForward = detectLongestModelAxis(arrowTemplate); normalizeProp(arrowTemplate, .92); }
+  if (quiverResult.value) { quiverObject = quiverResult.value; normalizeProp(quiverObject, .82); }
+  shootingClip = makeInPlaceClip(shootingResult.value?.animations?.[0] || null);
+  shootingAction = shootingClip ? playerMixer.clipAction(shootingClip) : null;
+
+  const bowPosition = new THREE.Vector3(3.25, 0.04, -1.65);
+  if (bowWorld) {
+    bowWorld.position.copy(bowPosition);
+    bowWorld.rotation.set(0, Math.PI * .5, 0);
+    scene.add(bowWorld);
+  } else {
+    const bowPlaceholder = new THREE.Group();
+    const arc = new THREE.Mesh(new THREE.TorusGeometry(.52, .045, 8, 36, Math.PI * 1.35), new THREE.MeshStandardMaterial({ color: 0x9a6536, roughness: .72 }));
+    arc.rotation.z = -Math.PI * .5; bowPlaceholder.add(arc); bowPlaceholder.position.copy(bowPosition); scene.add(bowPlaceholder); bowWorld = bowPlaceholder;
+  }
+  bowPickupMarker = new THREE.Mesh(
+    new THREE.RingGeometry(.72, .93, 32),
+    new THREE.MeshBasicMaterial({ color: 0xe7cc75, transparent: true, opacity: .9, side: THREE.DoubleSide })
+  );
+  bowPickupMarker.rotation.x = -Math.PI / 2;
+  bowPickupMarker.position.set(bowPosition.x, .055, bowPosition.z);
+  scene.add(bowPickupMarker);
+
+  const character = playerVisual?.children?.[0];
+  // La mano izquierda sostiene el arco; la derecha retira y tensa la flecha.
+  bowHandBone = character ? findBone(character, /left.?hand$/i) : null;
+  arrowHandBone = character ? findBone(character, /right.?hand$/i) : null;
+  const handParent = bowHandBone || playerVisual;
+  if (bowWorld) {
+    bowHandObject = bowWorld.clone(true);
+    bowHandObject.position.set(.02, .015, .02);
+    bowHandObject.rotation.set(Math.PI / 2, 0, Math.PI / 2);
+    handParent.add(bowHandObject);
+    bowHandObject.visible = false;
+  }
+  if (arrowTemplate) {
+    const arrowParent = arrowHandBone || playerVisual;
+    heldArrowObject = arrowTemplate.clone(true);
+    heldArrowObject.position.set(.02, .01, .04);
+    heldArrowObject.quaternion.setFromUnitVectors(arrowLocalForward, new THREE.Vector3(0, 0, 1));
+    arrowParent.add(heldArrowObject);
+    heldArrowObject.visible = false;
+  }
+  if (quiverObject) {
+    const backBone = character ? findBone(character, /spine2?$|spine1$/i) : null;
+    const backParent = backBone || playerVisual;
+    quiverObject.position.set(.17, .02, -.20);
+    quiverObject.rotation.set(0, Math.PI, 0);
+    backParent.add(quiverObject);
+    quiverObject.visible = false;
+  }
+  if (arrowTemplate) arrowTemplate.visible = false;
+  updateWeaponHud();
+}
+
+function detectLongestModelAxis(object) {
+  object.updateMatrixWorld(true);
+  const bounds = new THREE.Box3().setFromObject(object);
+  const min = bounds.min;
+  const max = bounds.max;
+  const size = new THREE.Vector3(); bounds.getSize(size);
+  let axis = new THREE.Vector3(1, 0, 0);
+  let minimum = min.x, maximum = max.x;
+  if (size.y > size.x && size.y >= size.z) { axis.set(0, 1, 0); minimum = min.y; maximum = max.y; }
+  else if (size.z > size.x && size.z > size.y) { axis.set(0, 0, 1); minimum = min.z; maximum = max.z; }
+  // Most downloaded arrow FBX files place the shaft from their origin toward
+  // the positive end of the longest axis; flip only when the pivot is nearer max.
+  if (Math.abs(maximum) < Math.abs(minimum)) axis.negate();
+  return axis;
+}
+
+function normalizeProp(object, maxDimension) {
+  object.updateMatrixWorld(true);
+  const bounds = new THREE.Box3().setFromObject(object);
+  const size = new THREE.Vector3(); bounds.getSize(size);
+  const max = Math.max(size.x, size.y, size.z, .001);
+  object.scale.multiplyScalar(maxDimension / max);
+  object.updateMatrixWorld(true);
+}
+
+function setupWeaponButton() {
+  actionButton.addEventListener('click', () => {
+    if (!bowPickedUp) {
+      if (arrowPickupDistance <= BOW_PICKUP_DISTANCE) pickUpBow();
+      return;
+    }
+    fireArrow();
+  });
+  updateWeaponHud();
+}
+
+function pickUpBow() {
+  if (bowPickedUp || !bowHandObject) return;
+  bowPickedUp = true;
+  bowHandObject.visible = true;
+  if (bowPickupMarker) bowPickupMarker.visible = false;
+  if (bowWorld) { bowWorld.visible = false; bowWorld.removeFromParent(); }
+  if (quiverObject) quiverObject.visible = true;
+  ammoHud.classList.remove('hidden');
+  aimCrosshair.classList.remove('hidden');
+  updateWeaponHud();
+}
+
+function updateWeaponHud() {
+  if (!actionButton) return;
+  if (!bowPickedUp) {
+    const close = arrowPickupDistance <= BOW_PICKUP_DISTANCE;
+    actionButton.textContent = close ? 'TOMAR' : 'ATACAR';
+    actionButton.disabled = !close;
+    actionButton.classList.toggle('ready', close);
+  } else {
+    actionButton.textContent = arrowsRemaining > 0 ? (shootingInProgress ? '...' : 'ATACAR') : 'SIN FLECHAS';
+    actionButton.disabled = arrowsRemaining <= 0 || shootingInProgress;
+  }
+  if (ammoValue) ammoValue.textContent = String(arrowsRemaining);
+}
+
+function fireArrow() {
+  if (!bowPickedUp || arrowsRemaining <= 0 || shootingInProgress || !arrowTemplate) return;
+  shootingInProgress = true;
+  shootingReleasedArrow = false;
+  shootingTimer = 0;
+  shootingDrawAt = shootingClip ? shootingClip.duration * .26 : .15;
+  shootingReleaseAt = shootingClip ? shootingClip.duration * .68 : .38;
+  if (heldArrowObject) heldArrowObject.visible = false;
+  if (shootingAction) {
+    shootingAction.enabled = true;
+    shootingAction.reset();
+    shootingAction.setLoop(THREE.LoopOnce, 1);
+    shootingAction.clampWhenFinished = true;
+    shootingAction.timeScale = 1;
+    shootingAction.setEffectiveWeight(1);
+    shootingAction.fadeIn(.08).play();
+    if (activeAction && activeAction !== shootingAction) activeAction.fadeOut(.10);
+    activeAction = shootingAction;
+  }
+  updateWeaponHud();
+}
+
+function spawnArrowProjectile() {
+  if (!arrowTemplate || arrowsRemaining <= 0) return;
+  const arrow = arrowTemplate.clone(true);
+  arrow.visible = true;
+  const cameraDirection = new THREE.Vector3(); camera.getWorldDirection(cameraDirection);
+  const targetPoint = camera.position.clone().addScaledVector(cameraDirection, 48);
+  const facing = new THREE.Vector3(0, 0, 1).applyQuaternion(playerVisual.quaternion).normalize();
+  const start = bowHandObject ? bowHandObject.getWorldPosition(new THREE.Vector3()) : playerRoot.position.clone().add(new THREE.Vector3(0, 1.55, 0));
+  start.addScaledVector(facing, .34).add(new THREE.Vector3(0, .06, 0));
+  const direction = targetPoint.sub(start).normalize();
+  arrow.position.copy(start);
+  arrow.quaternion.setFromUnitVectors(arrowLocalForward, direction);
+  scene.add(arrow);
+  projectiles.push({ object: arrow, direction, distance: 0, life: 0, active: true });
+  arrowsRemaining = Math.max(0, arrowsRemaining - 1);
+  updateWeaponHud();
+}
+
+function updateWeapon(delta) {
+  if (shootingInProgress) {
+    shootingTimer += delta;
+    const animationTime = shootingAction ? shootingAction.time : shootingTimer;
+    if (!shootingReleasedArrow && animationTime >= shootingDrawAt && heldArrowObject) heldArrowObject.visible = true;
+    if (!shootingReleasedArrow && animationTime >= shootingReleaseAt) {
+      shootingReleasedArrow = true;
+      if (heldArrowObject) heldArrowObject.visible = false;
+      spawnArrowProjectile();
+    }
+    const duration = shootingClip?.duration || .9;
+    if (shootingTimer >= duration + .08) {
+      shootingInProgress = false;
+      if (heldArrowObject) heldArrowObject.visible = false;
+      if (shootingAction) shootingAction.fadeOut(.08);
+      switchAction(playerMoving ? runningAction : idleAction || runningAction);
+      updateWeaponHud();
+    }
+  }
+
+  if (!bowPickedUp && bowWorld && bowWorld.parent === scene) {
+    arrowPickupDistance = Math.hypot(
+      playerRoot.position.x - bowWorld.position.x,
+      playerRoot.position.z - bowWorld.position.z
+    );
+    if (bowPickupMarker) {
+      bowPickupMarker.rotation.z += delta * .65;
+      const pulse = 1 + Math.sin(elapsed * 2.6) * .035;
+      bowPickupMarker.scale.setScalar(pulse);
+    }
+  } else if (!bowPickedUp) {
+    arrowPickupDistance = Infinity;
+  }
+  updateWeaponHud();
+
+  for (let i = projectiles.length - 1; i >= 0; i--) {
+    const projectile = projectiles[i];
+    const step = ARROW_SPEED * delta;
+    const origin = projectile.object.position.clone();
+    const horizontal = Math.hypot(projectile.direction.x, projectile.direction.z);
+    let wallDistance = Infinity;
+    if (horizontal > .0001) {
+      const distance2D = getNearestWallHit(origin.x, origin.z, projectile.direction.x / horizontal, projectile.direction.z / horizontal, ARROW_SPEED * delta * horizontal + .02);
+      if (distance2D !== null) wallDistance = distance2D / horizontal;
+    }
+
+    const raycaster = new THREE.Raycaster(origin, projectile.direction, 0, step + .12);
+    let nearestHit = null;
+    let nearestZombie = null;
+    for (const zombie of zombies) {
+      if (zombie.dead) continue;
+      const targets = zombie.model ? [zombie.model] : zombie.visual.children;
+      const hits = raycaster.intersectObjects(targets, true);
+      if (hits.length && (!nearestHit || hits[0].distance < nearestHit.distance)) {
+        nearestHit = hits[0]; nearestZombie = zombie;
+      }
+    }
+
+    if (nearestHit && nearestHit.distance <= Math.min(step + .12, wallDistance)) {
+      projectile.object.position.copy(nearestHit.point);
+      damageZombieInstance(nearestZombie, ARROW_DAMAGE, projectile.object);
+      projectiles.splice(i, 1);
+      continue;
+    }
+    if (wallDistance <= step) {
+      scene.remove(projectile.object);
+      projectiles.splice(i, 1);
+      continue;
+    }
+
+    projectile.object.position.addScaledVector(projectile.direction, step);
+    projectile.distance += step; projectile.life += delta;
+    if (projectile.distance >= ARROW_MAX_DISTANCE || projectile.life > 3.2) {
+      scene.remove(projectile.object);
+      projectiles.splice(i, 1);
+    }
+  }
+}
+
+function getNearestWallHit(x, z, dirX, dirZ, maxDistance) {
+  let nearest = null;
+  for (const wall of wallColliders) {
+    const hit = rayBoxDistance2D(x, z, dirX, dirZ, wall, maxDistance);
+    if (hit !== null && (nearest === null || hit < nearest)) nearest = hit;
+  }
+  return nearest;
 }
 
 function getMazeNeighbors(cell) {
   const result = [];
-  const cellInsidePlaza = Math.hypot(cell.x * CELL, cell.z * CELL) < PLAZA_RADIUS - WALL_THICKNESS;
+  const cellInsidePlaza = Math.max(Math.abs(cell.x * CELL), Math.abs(cell.z * CELL)) < PLAZA_HALF_SIZE - WALL_THICKNESS;
   for (const direction of ZOMBIE_NAV_DIRECTIONS) {
     const next = worldCellMap.get(key(cell.x + direction.dx, cell.z + direction.dz));
     if (!next) continue;
-    const nextInsidePlaza = Math.hypot(next.x * CELL, next.z * CELL) < PLAZA_RADIUS - WALL_THICKNESS;
+    const nextInsidePlaza = Math.max(Math.abs(next.x * CELL), Math.abs(next.z * CELL)) < PLAZA_HALF_SIZE - WALL_THICKNESS;
 
-    // The circular courtyard is physically open, so its internal maze-grid walls
+    // The square courtyard is physically open, so its internal grid walls
     // must not split the navigation graph.
     if (cellInsidePlaza && nextInsidePlaza) {
       result.push(next);
       continue;
     }
 
-    // Only the two real openings in the circular wall connect courtyard to maze.
+    // Only the two real east/west openings in the square wall connect the courtyard.
     if (cellInsidePlaza !== nextInsidePlaza) {
       if (!cell.walls[direction.wall] && passageClearsCentralPlaza(cell, next)) result.push(next);
       continue;
@@ -864,12 +1503,9 @@ function getMazeNeighbors(cell) {
 function passageClearsCentralPlaza(a, b) {
   const midX = (a.x + b.x) * 0.5 * CELL;
   const midZ = (a.z + b.z) * 0.5 * CELL;
-  const radius = Math.hypot(midX, midZ);
-  if (Math.abs(radius - PLAZA_RADIUS) > CELL * 0.78) return true;
-  const angle = normalizeAngle(Math.atan2(midZ, midX));
-  const eastGate = Math.abs(angle) <= PLAZA_GATE_HALF_ANGLE + 0.10;
-  const westGate = Math.abs(Math.abs(angle) - Math.PI) <= PLAZA_GATE_HALF_ANGLE + 0.10;
-  return eastGate || westGate;
+  // The square courtyard has entrances only through its east and west sides.
+  const crossesEastWestSide = Math.abs(midX) >= PLAZA_HALF_SIZE - CELL * .35;
+  return crossesEastWestSide && Math.abs(midZ) <= PLAZA_GATE_HALF_WIDTH + CELL * .18;
 }
 
 function findFarthestMazeCell(startX, startZ) {
@@ -887,8 +1523,8 @@ function findFarthestMazeCell(startX, startZ) {
       farthestAny = cell;
       farthestAnyDistance = distance;
     }
-    const radius = Math.hypot(cell.x * CELL, cell.z * CELL);
-    if (radius > PLAZA_RADIUS + CELL * 0.35 && distance > farthestOutsideDistance) {
+    const outsideSquare = Math.max(Math.abs(cell.x * CELL), Math.abs(cell.z * CELL));
+    if (outsideSquare > PLAZA_HALF_SIZE + CELL * 0.35 && distance > farthestOutsideDistance) {
       farthestOutside = cell;
       farthestOutsideDistance = distance;
     }
@@ -922,230 +1558,6 @@ function makePathParentsFromPlayer(targetX, targetZ) {
   }
   return parents;
 }
-
-function updateZombie(delta) {
-  if (!zombieRoot || zombieDead || !playerRoot) return;
-  zombieAttackCooldown = Math.max(0, zombieAttackCooldown - delta);
-  const dx = playerRoot.position.x - zombieRoot.position.x;
-  const dz = playerRoot.position.z - zombieRoot.position.z;
-  const distance = Math.hypot(dx, dz);
-  const hasSight = distance <= ZOMBIE_DETECT_DISTANCE && hasClearSightBetween(
-    zombieRoot.position.x, zombieRoot.position.z, playerRoot.position.x, playerRoot.position.z
-  );
-
-  if (hasSight || distance <= ZOMBIE_HEARING_DISTANCE) {
-    zombieLastKnown = { x: playerRoot.position.x, z: playerRoot.position.z };
-    zombieAlertTimer = 10;
-  } else {
-    zombieAlertTimer = Math.max(0, zombieAlertTimer - delta);
-  }
-
-  if (zombieAttackRemaining > 0) {
-    const previous = zombieAttackRemaining;
-    zombieAttackRemaining = Math.max(0, zombieAttackRemaining - delta);
-    if (!zombieAttackImpactDone && previous > 0.42 && zombieAttackRemaining <= 0.42) {
-      const currentDistance = Math.hypot(
-        playerRoot.position.x - zombieRoot.position.x,
-        playerRoot.position.z - zombieRoot.position.z
-      );
-      const clearHit = hasClearSightBetween(
-        zombieRoot.position.x, zombieRoot.position.z,
-        playerRoot.position.x, playerRoot.position.z
-      );
-      if (currentDistance <= ZOMBIE_ATTACK_DISTANCE + 0.35 && clearHit) applyPlayerDamage(18);
-      zombieAttackImpactDone = true;
-    }
-    if (zombieAttackRemaining <= 0) setZombieAction(zombieAlertTimer > 0 ? 'run' : 'idle');
-    animateZombiePlaceholder(delta);
-    return;
-  }
-
-  if (zombieAlertTimer > 0) {
-    if (hasSight || distance <= ZOMBIE_HEARING_DISTANCE) {
-      zombieLastKnown = { x: playerRoot.position.x, z: playerRoot.position.z };
-    }
-
-    if (distance <= ZOMBIE_ATTACK_DISTANCE && hasSight && zombieAttackCooldown <= 0) {
-      zombieAttackRemaining = 0.92;
-      zombieAttackCooldown = 1.18;
-      zombieAttackImpactDone = false;
-      setZombieAction('attack');
-      setZombieStatus('ZOMBI: ATACANDO');
-      animateZombiePlaceholder(delta);
-      return;
-    }
-
-    zombieRepathTimer -= delta;
-    if (zombieRepathTimer <= 0) {
-      zombiePathParents = makePathParentsFromPlayer(
-        zombieLastKnown?.x ?? playerRoot.position.x,
-        zombieLastKnown?.z ?? playerRoot.position.z
-      );
-      zombieRepathTimer = 0.42;
-    }
-
-    const zombieCellX = Math.round(zombieRoot.position.x / CELL);
-    const zombieCellZ = Math.round(zombieRoot.position.z / CELL);
-    const currentKey = key(zombieCellX, zombieCellZ);
-    const nextKey = zombiePathParents.get(currentKey);
-    if (nextKey) {
-      const [nextX, nextZ] = nextKey.split(',').map(Number);
-      zombieWaypoint = { x: nextX * CELL, z: nextZ * CELL };
-    } else if (zombieLastKnown) {
-      zombieWaypoint = { x: zombieLastKnown.x, z: zombieLastKnown.z };
-    }
-
-    const target = zombieWaypoint || zombieLastKnown;
-    if (target) {
-      const chaseSpeed = hasSight ? ZOMBIE_SPEED : ZOMBIE_SPEED * 0.76;
-      const remaining = moveZombieToward(target.x, target.z, delta, chaseSpeed);
-      if (remaining < 1.3 && zombieLastKnown && !hasSight) {
-        // The zombie reached the last place it saw/heard and searches briefly.
-        zombieVisual.rotation.y += delta * 0.55;
-        if (distance > ZOMBIE_HEARING_DISTANCE) zombieAlertTimer = Math.max(0, zombieAlertTimer - delta * 1.4);
-      }
-    }
-    const travelAnimation = hasSight || !zombieActions.walk ? 'run' : 'walk';
-    setZombieAction(travelAnimation);
-    setZombieStatus(hasSight ? 'ZOMBI: TE PERSIGUE' : 'ZOMBI: TE BUSCA');
-  } else {
-    zombieWaypoint = null;
-    setZombieAction('idle');
-    setZombieStatus('ZOMBI: ESPERANDO');
-  }
-
-  animateZombiePlaceholder(delta);
-}
-
-function moveZombieToward(targetX, targetZ, delta, speed) {
-  const dx = targetX - zombieRoot.position.x;
-  const dz = targetZ - zombieRoot.position.z;
-  const distance = Math.hypot(dx, dz);
-  if (distance < 0.001) return 0;
-  const directionX = dx / distance;
-  const directionZ = dz / distance;
-  zombieVisual.rotation.y = Math.atan2(directionX, directionZ);
-  const travel = Math.min(distance, speed * delta);
-  const steps = Math.max(1, Math.ceil(travel / 0.18));
-  const stepX = directionX * travel / steps;
-  const stepZ = directionZ * travel / steps;
-  for (let i = 0; i < steps; i++) {
-    const nextX = zombieRoot.position.x + stepX;
-    if (canOccupy(nextX, zombieRoot.position.z, ZOMBIE_RADIUS)) zombieRoot.position.x = nextX;
-    const nextZ = zombieRoot.position.z + stepZ;
-    if (canOccupy(zombieRoot.position.x, nextZ, ZOMBIE_RADIUS)) zombieRoot.position.z = nextZ;
-  }
-  return Math.hypot(targetX - zombieRoot.position.x, targetZ - zombieRoot.position.z);
-}
-
-function hasClearSightBetween(fromX, fromZ, toX, toZ) {
-  const dx = toX - fromX;
-  const dz = toZ - fromZ;
-  const distance = Math.hypot(dx, dz);
-  if (distance < 0.001) return true;
-  const dirX = dx / distance;
-  const dirZ = dz / distance;
-  const maxDistance = Math.max(0, distance - 0.65);
-  for (const wall of wallColliders) {
-    const hit = rayBoxDistance2D(fromX, fromZ, dirX, dirZ, wall, maxDistance);
-    if (hit !== null && hit < maxDistance) return false;
-  }
-  return true;
-}
-
-function setZombieAction(name) {
-  if (zombieMode === name && zombieActiveAction) return;
-  zombieMode = name;
-  const next = zombieActions[name];
-  if (!next) {
-    if (zombieActiveAction) {
-      zombieActiveAction.fadeOut(0.12);
-      zombieActiveAction = null;
-    }
-    return;
-  }
-  next.enabled = true;
-  next.reset();
-  next.setEffectiveWeight(1);
-  if (name === 'attack' || name === 'dying') {
-    next.setLoop(THREE.LoopOnce, 1);
-    next.clampWhenFinished = true;
-    next.timeScale = name === 'attack' ? 1.0 : 0.9;
-  } else {
-    next.setLoop(THREE.LoopRepeat, Infinity);
-    next.clampWhenFinished = false;
-    next.timeScale = name === 'run' ? 0.88 : 1;
-  }
-  next.fadeIn(0.14).play();
-  if (zombieActiveAction && zombieActiveAction !== next) zombieActiveAction.fadeOut(0.14);
-  zombieActiveAction = next;
-}
-
-function animateZombiePlaceholder(delta) {
-  if (!zombieFallbackParts) return;
-  zombieMotionTime += delta * (zombieMode === 'run' ? 8.5 : 2.2);
-  const stride = zombieMode === 'run' ? Math.sin(zombieMotionTime) * 0.62 : Math.sin(zombieMotionTime) * 0.06;
-  const attackLean = zombieMode === 'attack' ? 0.18 : 0;
-  const parts = zombieFallbackParts;
-  if (parts.leftArm) parts.leftArm.rotation.x = -0.28 + stride * 0.82 - attackLean;
-  if (parts.rightArm) parts.rightArm.rotation.x = -0.28 - stride * 0.82 - attackLean;
-  if (parts.leftLeg) parts.leftLeg.rotation.x = -stride * 0.72;
-  if (parts.rightLeg) parts.rightLeg.rotation.x = stride * 0.72;
-  if (parts.head) parts.head.rotation.z = Math.sin(zombieMotionTime * 0.6) * 0.035;
-  if (parts.torso) {
-    parts.torso.position.y = 1.08 + (zombieMode === 'run' ? Math.abs(stride) * 0.045 : 0);
-    parts.torso.rotation.x = -0.10 - attackLean;
-  }
-}
-
-function applyPlayerDamage(amount) {
-  if (playerInvulnerable > 0 || playerRespawnTimer > 0) return;
-  playerHealth = Math.max(0, playerHealth - amount);
-  playerInvulnerable = 0.72;
-  damageFlashTimer = 0.24;
-  damageFlash?.classList.add('active');
-  updateHealthHud();
-  setZombieStatus('¡EL ZOMBI TE GOLPEÓ!');
-  if (playerHealth <= 0) {
-    // Temporary test behavior: respawn in the central starting plaza.
-    playerRespawnTimer = 0.85;
-    playerRoot.position.set(0, 0, 0);
-    playerHealth = 100;
-    updateHealthHud();
-  }
-}
-
-function updatePlayerStatus(delta) {
-  playerInvulnerable = Math.max(0, playerInvulnerable - delta);
-  if (damageFlashTimer > 0) {
-    damageFlashTimer = Math.max(0, damageFlashTimer - delta);
-    if (damageFlashTimer === 0) damageFlash?.classList.remove('active');
-  }
-  if (playerRespawnTimer > 0) playerRespawnTimer = Math.max(0, playerRespawnTimer - delta);
-}
-
-function updateHealthHud() {
-  if (healthValue) healthValue.textContent = String(Math.round(playerHealth));
-  if (healthFill) healthFill.style.width = `${Math.max(0, playerHealth)}%`;
-}
-
-function setZombieStatus(text) {
-  if (enemyStateLabel && enemyStateLabel.textContent !== text) enemyStateLabel.textContent = text;
-}
-
-// Hook for the future weapon system: damageZombie(25) will trigger the FBX death clip.
-window.damageZombie = function damageZombie(amount = 25) {
-  if (!zombieRoot || zombieDead || !Number.isFinite(amount) || amount <= 0) return false;
-  zombieHealth = Math.max(0, zombieHealth - amount);
-  if (zombieHealth <= 0) {
-    zombieDead = true;
-    zombieAlertTimer = 0;
-    zombieAttackRemaining = 0;
-    setZombieAction('dying');
-    setZombieStatus('ZOMBI: ELIMINADO');
-  }
-  return true;
-};
 
 function prepareCharacterModel(object, targetHeight) {
   object.updateMatrixWorld(true);
@@ -1243,12 +1655,14 @@ function updateJoystick(event) {
 
 function updatePlayer(delta) {
   if (!playerRoot) return;
+  if (shootingInProgress) { playerMoving = false; return; }
   const kb = window.getKeyboardInput?.() || { x: 0, y: 0 };
   let ix = joystickVector.x;
   let iy = joystickVector.y;
   if (Math.abs(kb.x) + Math.abs(kb.y) > 0) { ix = kb.x; iy = kb.y; }
   const inputLength = Math.hypot(ix, iy);
   const moving = inputLength > .08;
+  playerMoving = moving;
   if (moving) {
     ix /= Math.max(1, inputLength);
     iy /= Math.max(1, inputLength);
@@ -1394,11 +1808,11 @@ function updateCamera(delta) {
   // A closer over-the-shoulder view, with a slightly elevated look angle.
   const target = new THREE.Vector3(
     playerRoot.position.x,
-    playerRoot.position.y + 1.22,
+    playerRoot.position.y + 1.42,
     playerRoot.position.z
   );
-  const desiredDistance = 4.35;
-  const cameraHeight = 1.95 + cameraPitch * 2.0;
+  const desiredDistance = 4.7;
+  const cameraHeight = 2.18 + cameraPitch * 2.0;
   const desiredPosition = playerRoot.position.clone().add(
     new THREE.Vector3(
       Math.sin(cameraYaw) * desiredDistance,
@@ -1542,15 +1956,17 @@ function drawMinimap() {
       mapCtx.stroke();
     }
 
-    // Temporary test marker: the zombie stays visible even in unexplored/dark cells.
-    if (zombieRoot) {
-      const zombiePoint = toMap(zombieRoot.position.x, zombieRoot.position.z);
+    // Temporary test markers: all three enemies remain visible on the map,
+    // even in unexplored/dark cells, until the marker is removed in a later pass.
+    for (const zombie of zombies) {
+      if (!zombie.root.visible) continue;
+      const zombiePoint = toMap(zombie.root.position.x, zombie.root.position.z);
       mapCtx.save();
       mapCtx.shadowColor = '#ff1e18';
       mapCtx.shadowBlur = 9;
-      mapCtx.fillStyle = zombieDead ? '#8f7773' : '#ff3028';
+      mapCtx.fillStyle = zombie.dead ? '#8f7773' : '#ff3028';
       mapCtx.beginPath();
-      mapCtx.arc(zombiePoint.x, zombiePoint.y, 4.8, 0, Math.PI * 2);
+      mapCtx.arc(zombiePoint.x, zombiePoint.y, 4.3, 0, Math.PI * 2);
       mapCtx.fill();
       mapCtx.shadowBlur = 0;
       mapCtx.strokeStyle = '#fff1e8';
@@ -1611,8 +2027,9 @@ function animate() {
   mapTimer += delta;
   if (playerMixer) playerMixer.update(delta);
   if (playerRoot) updatePlayer(delta);
-  if (zombieMixer) zombieMixer.update(delta);
-  updateZombie(delta);
+  for (const zombie of zombies) zombie.mixer?.update(delta);
+  updateZombies(delta);
+  updateWeapon(delta);
   updatePlayerStatus(delta);
   updateCamera(delta);
   if (mapTimer >= .18) { revealNearbyWorld(); drawMinimap(); mapTimer = 0; }
