@@ -1,16 +1,12 @@
 /**
- * Centraliza las rutas de los FBX del zombi.
- *
- * IMPORTANTE:
- * - Running.fbx se comparte con Swat y permanece en assets/Running.fbx.
- * - Los demás archivos del zombi van dentro de assets/zombie/.
- * - Este módulo solo define las rutas; no descarga ni carga modelos por sí solo.
+ * Rutas del zombi. Los archivos FBX no se incluyen en el parche: cópialos
+ * manualmente a assets/zombie/ con los nombres indicados en el README del ZIP.
+ * Running.fbx se comparte desde assets/ y no debe duplicarse.
  */
 export function makeZombieAssetPaths(assetBase = './assets/') {
   const base = String(assetBase || './assets/');
   const root = base.endsWith('/') ? base : `${base}/`;
   const zombie = `${root}zombie/`;
-
   return Object.freeze({
     model: `${zombie}Zombie_Model.fbx`,
     idle: `${zombie}Zombie_Idle.fbx`,

@@ -4,10 +4,7 @@ import { makeZombieAssetPaths } from './zombie-assets.js';
 
 // Vite copies files from assets/ to the root of dist/ for the Android bundle.
 const ASSET = import.meta.env.PROD ? './' : './assets/';
-// Rutas preparadas para el enemigo. Estos FBX no se cargan todavía;
-// se activarán cuando integremos el zombi y verifiquemos sus clips.
 const ZOMBIE_ASSETS = makeZombieAssetPaths(ASSET);
-console.info('[Maze Runner] Rutas del zombi preparadas (sin cargar):', ZOMBIE_ASSETS);
 const CELL = 9.6;
 const HALF = CELL / 2;
 const GRID_RADIUS = 12.25;
@@ -19,6 +16,11 @@ const EXIT_CELL = { x: 0, z: -12 };
 const MAP_PADDING = 9;
 const PLAYER_RADIUS = 0.98;
 const PLAYER_SPEED = 6.2;
+const ZOMBIE_SPEED = 4.35;
+const ZOMBIE_RADIUS = 0.82;
+const ZOMBIE_DETECT_DISTANCE = 43;
+const ZOMBIE_HEARING_DISTANCE = 13;
+const ZOMBIE_ATTACK_DISTANCE = 2.65;
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 
 const container = document.getElementById('game-container');
@@ -31,11 +33,40 @@ const mapCtx = minimap.getContext('2d');
 const joystick = document.getElementById('joystick');
 const joystickKnob = document.getElementById('joystick-knob');
 const resetCameraButton = document.getElementById('reset-camera');
+const healthValue = document.getElementById('health-value');
+const healthFill = document.getElementById('health-fill');
+const enemyStateLabel = document.getElementById('enemy-state');
+const damageFlash = document.getElementById('damage-flash');
 
 let scene, camera, renderer, clock;
 let playerRoot, playerMixer, runningAction, idleAction, activeAction;
 let playerVisual;
 let idleClip, runningClip;
+let worldCellMap = new Map();
+let zombieRoot = null;
+let zombieVisual = null;
+let zombieMixer = null;
+let zombieActions = {};
+let zombieActiveAction = null;
+let zombieFallbackParts = null;
+let zombieUsesFbxModel = false;
+let zombieMode = 'idle';
+let zombieHealth = 100;
+let zombieDead = false;
+let zombieLastKnown = null;
+let zombieAlertTimer = 0;
+let zombieRepathTimer = 0;
+let zombieAttackRemaining = 0;
+let zombieAttackCooldown = 0;
+let zombieAttackImpactDone = false;
+let zombieMotionTime = 0;
+let zombieWaypoint = null;
+let zombiePathParents = new Map();
+let zombieHealthRestored = false;
+let playerHealth = 100;
+let playerInvulnerable = 0;
+let damageFlashTimer = 0;
+let playerRespawnTimer = 0;
 const exploredCells = new Set();
 const exploredWalls = new Set();
 const EXPLORE_RADIUS = CELL * 3.0;
@@ -156,16 +187,14 @@ function makeInPlaceClip(sourceClip) {
 
 function createWorld() {
   const groundTexture = loadTiledTexture('textures/ground_dirt_grass.png', 22, 22);
-  const groundHeight = loadTiledTexture('textures/ground_dirt_grass_height.png', 22, 22, 4, THREE.NoColorSpace);
   const dryTexture = loadTiledTexture('textures/ground_dry.png', 2.8, 2.8);
-  const dryHeight = loadTiledTexture('textures/ground_dry_height.png', 2.8, 2.8, 4, THREE.NoColorSpace);
   const clearingTexture = groundTexture.clone();
   clearingTexture.repeat.set(3.2, 3.2);
 
   const ground = new THREE.Mesh(
     new THREE.CircleGeometry(139, 128),
     new THREE.MeshStandardMaterial({
-      map: groundTexture, bumpMap: groundHeight, bumpScale: 0.075,
+      map: groundTexture,
       roughness: 1, color: 0xffffff
     })
   );
@@ -184,21 +213,19 @@ function createWorld() {
   scene.add(outerGround);
 
   const cells = generateMazeCells();
+  worldCellMap = cells;
   worldCells = [...cells.values()];
   mapWorldBounds = getWorldMapBounds(worldCells);
 
   // Retain the original textures and mix them with the two new wall variants.
   const wallTexture = loadTiledTexture('textures/wall_stone.png', 2, 2);
-  const wallHeight = loadTiledTexture('textures/wall_stone_height.png', 2, 2, 4, THREE.NoColorSpace);
   const darkTexture = loadTiledTexture('textures/wall_stone_dark.png', 2, 2);
-  const darkHeight = loadTiledTexture('textures/wall_stone_dark_height.png', 2, 2, 4, THREE.NoColorSpace);
   const mossTexture = loadTiledTexture('textures/wall_stone_moss.png', 2, 2);
-  const mossHeight = loadTiledTexture('textures/wall_stone_moss_height.png', 2, 2, 4, THREE.NoColorSpace);
 
   const wallMaterials = [
-    new THREE.MeshStandardMaterial({ map: wallTexture, bumpMap: wallHeight, bumpScale: 0.13, roughness: 0.96, metalness: 0 }),
-    new THREE.MeshStandardMaterial({ map: darkTexture, bumpMap: darkHeight, bumpScale: 0.15, roughness: 0.98, metalness: 0 }),
-    new THREE.MeshStandardMaterial({ map: mossTexture, bumpMap: mossHeight, bumpScale: 0.16, roughness: 1, metalness: 0 })
+    new THREE.MeshStandardMaterial({ map: wallTexture, roughness: 0.96, metalness: 0 }),
+    new THREE.MeshStandardMaterial({ map: darkTexture, roughness: 0.98, metalness: 0 }),
+    new THREE.MeshStandardMaterial({ map: mossTexture, roughness: 1, metalness: 0 })
   ];
 
   const wallGeo = new THREE.BoxGeometry(CELL + .16, WALL_HEIGHT, WALL_THICKNESS);
@@ -288,7 +315,7 @@ function createWorld() {
   markerTop.position.set(0, .31, 0);
   scene.add(markerTop);
 
-  createGroundWearPatches(dryTexture, dryHeight, worldCells);
+  createGroundWearPatches(dryTexture, worldCells);
   createWallBaseDetails();
   createExitGate(wallMaterials[0]);
 }
@@ -340,7 +367,7 @@ function clipWallToPlaza(x, z, horizontal) {
     });
 }
 
-function createGroundWearPatches(dryTexture, dryHeight, cells) {
+function createGroundWearPatches(dryTexture, cells) {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 256;
   const ctx = canvas.getContext('2d');
@@ -354,7 +381,7 @@ function createGroundWearPatches(dryTexture, dryHeight, cells) {
   alphaMap.colorSpace = THREE.NoColorSpace;
 
   const material = new THREE.MeshStandardMaterial({
-    map: dryTexture, bumpMap: dryHeight, bumpScale: .055,
+    map: dryTexture,
     alphaMap, transparent: true, opacity: .82,
     depthWrite: false, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1
   });
@@ -679,7 +706,446 @@ async function loadCharacters() {
   else if (runningAction) { runningAction.play(); activeAction = runningAction; }
 
   revealNearbyWorld();
+  await loadZombie(loader, runningClip);
 }
+
+
+const ZOMBIE_NAV_DIRECTIONS = [
+  { dx: 0, dz: -1, wall: 'N' },
+  { dx: 1, dz: 0, wall: 'E' },
+  { dx: 0, dz: 1, wall: 'S' },
+  { dx: -1, dz: 0, wall: 'W' }
+];
+
+async function loadZombie(loader, sharedRunningClip) {
+  loadingDetail.textContent = 'Preparando el enemigo de prueba';
+  const [modelResult, idleClip, walkClip, attackClip, dyingClip] = await Promise.all([
+    loader.loadAsync(ZOMBIE_ASSETS.model).then(value => ({ value })).catch(error => ({ error })),
+    loadOptionalClip(loader, ZOMBIE_ASSETS.idle),
+    loadOptionalClip(loader, ZOMBIE_ASSETS.walkTurnLeft),
+    loadOptionalClip(loader, ZOMBIE_ASSETS.attack),
+    loadOptionalClip(loader, ZOMBIE_ASSETS.dying)
+  ]);
+
+  zombieRoot = new THREE.Group();
+  const spawn = findFarthestMazeCell(0, 0);
+  zombieRoot.position.set(spawn.x * CELL, 0, spawn.z * CELL);
+  zombieVisual = new THREE.Group();
+  zombieVisual.rotation.y = Math.PI; // Orientación inicial igual que Swat.
+  zombieRoot.add(zombieVisual);
+  scene.add(zombieRoot);
+
+  if (modelResult.value) {
+    const model = modelResult.value;
+    prepareCharacterModel(model, 1.95);
+    zombieVisual.add(model);
+    zombieUsesFbxModel = true;
+    zombieMixer = new THREE.AnimationMixer(model);
+    const clips = {
+      idle: idleClip,
+      walk: walkClip,
+      run: sharedRunningClip,
+      attack: attackClip,
+      dying: dyingClip
+    };
+    for (const [name, clip] of Object.entries(clips)) {
+      if (!clip) continue;
+      zombieActions[name] = zombieMixer.clipAction(clip);
+    }
+    setZombieAction('idle');
+    console.info('[Maze Runner] Modelo FBX del zombi cargado. Animaciones disponibles:', Object.keys(zombieActions));
+  } else {
+    // Temporary stand-in so the AI and the red minimap marker can be tested
+    // before the zombie FBX files are copied into assets/zombie/.
+    zombieFallbackParts = createZombieTestPlaceholder(zombieVisual);
+    console.warn('[Maze Runner] No se encontró Zombie_Model.fbx; se usa un zombi provisional.', modelResult.error);
+    setZombieStatus('ZOMBI: PROBANDO IA');
+  }
+
+  zombieRoot.visible = true;
+  updatePlayerStatus(0);
+}
+
+async function loadOptionalClip(loader, path) {
+  try {
+    const fbx = await loader.loadAsync(path);
+    const clip = fbx.animations?.[0] || null;
+    if (!clip) console.warn(`El archivo ${path} no contiene animación.`);
+    return makeInPlaceClip(clip);
+  } catch (error) {
+    console.info(`[Maze Runner] Animación opcional no disponible todavía: ${path}`);
+    return null;
+  }
+}
+
+function createZombieTestPlaceholder(parent) {
+  const skin = new THREE.MeshStandardMaterial({ color: 0x58734a, roughness: 0.94 });
+  const skinDark = new THREE.MeshStandardMaterial({ color: 0x354a31, roughness: 1 });
+  const raggedCloth = new THREE.MeshStandardMaterial({ color: 0x463c32, roughness: 1 });
+  const eye = new THREE.MeshStandardMaterial({ color: 0xd8c48a, emissive: 0x6e291e, emissiveIntensity: 0.7, roughness: 0.4 });
+  const parts = {};
+
+  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.34, 0.72, 4, 8), raggedCloth);
+  torso.position.set(0, 1.08, 0);
+  torso.rotation.x = -0.10;
+  torso.castShadow = true;
+  parent.add(torso);
+  parts.torso = torso;
+
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.34, 14, 12), skin);
+  head.position.set(0, 1.82, -0.04);
+  head.scale.set(0.95, 1.08, 0.94);
+  head.castShadow = true;
+  parent.add(head);
+  parts.head = head;
+
+  const jaw = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.12, 0.24), skinDark);
+  jaw.position.set(0, 1.61, 0.18);
+  parent.add(jaw);
+
+  for (const side of [-1, 1]) {
+    const eyeMesh = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), eye);
+    eyeMesh.position.set(side * 0.13, 1.87, 0.335);
+    parent.add(eyeMesh);
+
+    const armPivot = new THREE.Group();
+    armPivot.position.set(side * 0.43, 1.39, -0.01);
+    const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.13, 0.57, 4, 7), skin);
+    arm.position.set(0, -0.34, -0.015);
+    arm.rotation.x = -0.24;
+    arm.castShadow = true;
+    armPivot.add(arm);
+    parent.add(armPivot);
+    parts[side < 0 ? 'leftArm' : 'rightArm'] = armPivot;
+
+    const legPivot = new THREE.Group();
+    legPivot.position.set(side * 0.17, 0.62, 0.015);
+    const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.15, 0.54, 4, 7), skinDark);
+    leg.position.y = -0.29;
+    leg.castShadow = true;
+    legPivot.add(leg);
+    parent.add(legPivot);
+    parts[side < 0 ? 'leftLeg' : 'rightLeg'] = legPivot;
+  }
+
+  const shoulderTear = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.10, 0.40), skinDark);
+  shoulderTear.position.set(-0.24, 1.42, -0.02);
+  shoulderTear.rotation.z = -0.28;
+  parent.add(shoulderTear);
+  return parts;
+}
+
+function getMazeNeighbors(cell) {
+  const result = [];
+  const cellInsidePlaza = Math.hypot(cell.x * CELL, cell.z * CELL) < PLAZA_RADIUS - WALL_THICKNESS;
+  for (const direction of ZOMBIE_NAV_DIRECTIONS) {
+    const next = worldCellMap.get(key(cell.x + direction.dx, cell.z + direction.dz));
+    if (!next) continue;
+    const nextInsidePlaza = Math.hypot(next.x * CELL, next.z * CELL) < PLAZA_RADIUS - WALL_THICKNESS;
+
+    // The circular courtyard is physically open, so its internal maze-grid walls
+    // must not split the navigation graph.
+    if (cellInsidePlaza && nextInsidePlaza) {
+      result.push(next);
+      continue;
+    }
+
+    // Only the two real openings in the circular wall connect courtyard to maze.
+    if (cellInsidePlaza !== nextInsidePlaza) {
+      if (!cell.walls[direction.wall] && passageClearsCentralPlaza(cell, next)) result.push(next);
+      continue;
+    }
+
+    if (!cell.walls[direction.wall]) result.push(next);
+  }
+  return result;
+}
+
+function passageClearsCentralPlaza(a, b) {
+  const midX = (a.x + b.x) * 0.5 * CELL;
+  const midZ = (a.z + b.z) * 0.5 * CELL;
+  const radius = Math.hypot(midX, midZ);
+  if (Math.abs(radius - PLAZA_RADIUS) > CELL * 0.78) return true;
+  const angle = normalizeAngle(Math.atan2(midZ, midX));
+  const eastGate = Math.abs(angle) <= PLAZA_GATE_HALF_ANGLE + 0.10;
+  const westGate = Math.abs(Math.abs(angle) - Math.PI) <= PLAZA_GATE_HALF_ANGLE + 0.10;
+  return eastGate || westGate;
+}
+
+function findFarthestMazeCell(startX, startZ) {
+  const startKey = key(startX, startZ);
+  const startCell = worldCellMap.get(startKey) || worldCellMap.get(key(0, 0));
+  const queue = [{ cell: startCell, distance: 0 }];
+  const visited = new Set([key(startCell.x, startCell.z)]);
+  let farthestAny = startCell;
+  let farthestOutside = null;
+  let farthestAnyDistance = -1;
+  let farthestOutsideDistance = -1;
+  for (let i = 0; i < queue.length; i++) {
+    const { cell, distance } = queue[i];
+    if (distance > farthestAnyDistance) {
+      farthestAny = cell;
+      farthestAnyDistance = distance;
+    }
+    const radius = Math.hypot(cell.x * CELL, cell.z * CELL);
+    if (radius > PLAZA_RADIUS + CELL * 0.35 && distance > farthestOutsideDistance) {
+      farthestOutside = cell;
+      farthestOutsideDistance = distance;
+    }
+    for (const next of getMazeNeighbors(cell)) {
+      const nextKey = key(next.x, next.z);
+      if (visited.has(nextKey)) continue;
+      visited.add(nextKey);
+      queue.push({ cell: next, distance: distance + 1 });
+    }
+  }
+  // Prefer a reachable outer-maze cell so the test enemy does not spawn in the courtyard.
+  return farthestOutside || farthestAny;
+}
+
+function makePathParentsFromPlayer(targetX, targetZ) {
+  const targetCellX = Math.round(targetX / CELL);
+  const targetCellZ = Math.round(targetZ / CELL);
+  const targetCell = worldCellMap.get(key(targetCellX, targetCellZ)) || worldCellMap.get(key(0, 0));
+  const targetKey = key(targetCell.x, targetCell.z);
+  const queue = [targetCell];
+  const parents = new Map([[targetKey, null]]);
+  while (queue.length) {
+    const current = queue.shift();
+    const currentKey = key(current.x, current.z);
+    for (const next of getMazeNeighbors(current)) {
+      const nextKey = key(next.x, next.z);
+      if (parents.has(nextKey)) continue;
+      parents.set(nextKey, currentKey);
+      queue.push(next);
+    }
+  }
+  return parents;
+}
+
+function updateZombie(delta) {
+  if (!zombieRoot || zombieDead || !playerRoot) return;
+  zombieAttackCooldown = Math.max(0, zombieAttackCooldown - delta);
+  const dx = playerRoot.position.x - zombieRoot.position.x;
+  const dz = playerRoot.position.z - zombieRoot.position.z;
+  const distance = Math.hypot(dx, dz);
+  const hasSight = distance <= ZOMBIE_DETECT_DISTANCE && hasClearSightBetween(
+    zombieRoot.position.x, zombieRoot.position.z, playerRoot.position.x, playerRoot.position.z
+  );
+
+  if (hasSight || distance <= ZOMBIE_HEARING_DISTANCE) {
+    zombieLastKnown = { x: playerRoot.position.x, z: playerRoot.position.z };
+    zombieAlertTimer = 10;
+  } else {
+    zombieAlertTimer = Math.max(0, zombieAlertTimer - delta);
+  }
+
+  if (zombieAttackRemaining > 0) {
+    const previous = zombieAttackRemaining;
+    zombieAttackRemaining = Math.max(0, zombieAttackRemaining - delta);
+    if (!zombieAttackImpactDone && previous > 0.42 && zombieAttackRemaining <= 0.42) {
+      const currentDistance = Math.hypot(
+        playerRoot.position.x - zombieRoot.position.x,
+        playerRoot.position.z - zombieRoot.position.z
+      );
+      const clearHit = hasClearSightBetween(
+        zombieRoot.position.x, zombieRoot.position.z,
+        playerRoot.position.x, playerRoot.position.z
+      );
+      if (currentDistance <= ZOMBIE_ATTACK_DISTANCE + 0.35 && clearHit) applyPlayerDamage(18);
+      zombieAttackImpactDone = true;
+    }
+    if (zombieAttackRemaining <= 0) setZombieAction(zombieAlertTimer > 0 ? 'run' : 'idle');
+    animateZombiePlaceholder(delta);
+    return;
+  }
+
+  if (zombieAlertTimer > 0) {
+    if (hasSight || distance <= ZOMBIE_HEARING_DISTANCE) {
+      zombieLastKnown = { x: playerRoot.position.x, z: playerRoot.position.z };
+    }
+
+    if (distance <= ZOMBIE_ATTACK_DISTANCE && hasSight && zombieAttackCooldown <= 0) {
+      zombieAttackRemaining = 0.92;
+      zombieAttackCooldown = 1.18;
+      zombieAttackImpactDone = false;
+      setZombieAction('attack');
+      setZombieStatus('ZOMBI: ATACANDO');
+      animateZombiePlaceholder(delta);
+      return;
+    }
+
+    zombieRepathTimer -= delta;
+    if (zombieRepathTimer <= 0) {
+      zombiePathParents = makePathParentsFromPlayer(
+        zombieLastKnown?.x ?? playerRoot.position.x,
+        zombieLastKnown?.z ?? playerRoot.position.z
+      );
+      zombieRepathTimer = 0.42;
+    }
+
+    const zombieCellX = Math.round(zombieRoot.position.x / CELL);
+    const zombieCellZ = Math.round(zombieRoot.position.z / CELL);
+    const currentKey = key(zombieCellX, zombieCellZ);
+    const nextKey = zombiePathParents.get(currentKey);
+    if (nextKey) {
+      const [nextX, nextZ] = nextKey.split(',').map(Number);
+      zombieWaypoint = { x: nextX * CELL, z: nextZ * CELL };
+    } else if (zombieLastKnown) {
+      zombieWaypoint = { x: zombieLastKnown.x, z: zombieLastKnown.z };
+    }
+
+    const target = zombieWaypoint || zombieLastKnown;
+    if (target) {
+      const chaseSpeed = hasSight ? ZOMBIE_SPEED : ZOMBIE_SPEED * 0.76;
+      const remaining = moveZombieToward(target.x, target.z, delta, chaseSpeed);
+      if (remaining < 1.3 && zombieLastKnown && !hasSight) {
+        // The zombie reached the last place it saw/heard and searches briefly.
+        zombieVisual.rotation.y += delta * 0.55;
+        if (distance > ZOMBIE_HEARING_DISTANCE) zombieAlertTimer = Math.max(0, zombieAlertTimer - delta * 1.4);
+      }
+    }
+    const travelAnimation = hasSight || !zombieActions.walk ? 'run' : 'walk';
+    setZombieAction(travelAnimation);
+    setZombieStatus(hasSight ? 'ZOMBI: TE PERSIGUE' : 'ZOMBI: TE BUSCA');
+  } else {
+    zombieWaypoint = null;
+    setZombieAction('idle');
+    setZombieStatus('ZOMBI: ESPERANDO');
+  }
+
+  animateZombiePlaceholder(delta);
+}
+
+function moveZombieToward(targetX, targetZ, delta, speed) {
+  const dx = targetX - zombieRoot.position.x;
+  const dz = targetZ - zombieRoot.position.z;
+  const distance = Math.hypot(dx, dz);
+  if (distance < 0.001) return 0;
+  const directionX = dx / distance;
+  const directionZ = dz / distance;
+  zombieVisual.rotation.y = Math.atan2(directionX, directionZ);
+  const travel = Math.min(distance, speed * delta);
+  const steps = Math.max(1, Math.ceil(travel / 0.18));
+  const stepX = directionX * travel / steps;
+  const stepZ = directionZ * travel / steps;
+  for (let i = 0; i < steps; i++) {
+    const nextX = zombieRoot.position.x + stepX;
+    if (canOccupy(nextX, zombieRoot.position.z, ZOMBIE_RADIUS)) zombieRoot.position.x = nextX;
+    const nextZ = zombieRoot.position.z + stepZ;
+    if (canOccupy(zombieRoot.position.x, nextZ, ZOMBIE_RADIUS)) zombieRoot.position.z = nextZ;
+  }
+  return Math.hypot(targetX - zombieRoot.position.x, targetZ - zombieRoot.position.z);
+}
+
+function hasClearSightBetween(fromX, fromZ, toX, toZ) {
+  const dx = toX - fromX;
+  const dz = toZ - fromZ;
+  const distance = Math.hypot(dx, dz);
+  if (distance < 0.001) return true;
+  const dirX = dx / distance;
+  const dirZ = dz / distance;
+  const maxDistance = Math.max(0, distance - 0.65);
+  for (const wall of wallColliders) {
+    const hit = rayBoxDistance2D(fromX, fromZ, dirX, dirZ, wall, maxDistance);
+    if (hit !== null && hit < maxDistance) return false;
+  }
+  return true;
+}
+
+function setZombieAction(name) {
+  if (zombieMode === name && zombieActiveAction) return;
+  zombieMode = name;
+  const next = zombieActions[name];
+  if (!next) {
+    if (zombieActiveAction) {
+      zombieActiveAction.fadeOut(0.12);
+      zombieActiveAction = null;
+    }
+    return;
+  }
+  next.enabled = true;
+  next.reset();
+  next.setEffectiveWeight(1);
+  if (name === 'attack' || name === 'dying') {
+    next.setLoop(THREE.LoopOnce, 1);
+    next.clampWhenFinished = true;
+    next.timeScale = name === 'attack' ? 1.0 : 0.9;
+  } else {
+    next.setLoop(THREE.LoopRepeat, Infinity);
+    next.clampWhenFinished = false;
+    next.timeScale = name === 'run' ? 0.88 : 1;
+  }
+  next.fadeIn(0.14).play();
+  if (zombieActiveAction && zombieActiveAction !== next) zombieActiveAction.fadeOut(0.14);
+  zombieActiveAction = next;
+}
+
+function animateZombiePlaceholder(delta) {
+  if (!zombieFallbackParts) return;
+  zombieMotionTime += delta * (zombieMode === 'run' ? 8.5 : 2.2);
+  const stride = zombieMode === 'run' ? Math.sin(zombieMotionTime) * 0.62 : Math.sin(zombieMotionTime) * 0.06;
+  const attackLean = zombieMode === 'attack' ? 0.18 : 0;
+  const parts = zombieFallbackParts;
+  if (parts.leftArm) parts.leftArm.rotation.x = -0.28 + stride * 0.82 - attackLean;
+  if (parts.rightArm) parts.rightArm.rotation.x = -0.28 - stride * 0.82 - attackLean;
+  if (parts.leftLeg) parts.leftLeg.rotation.x = -stride * 0.72;
+  if (parts.rightLeg) parts.rightLeg.rotation.x = stride * 0.72;
+  if (parts.head) parts.head.rotation.z = Math.sin(zombieMotionTime * 0.6) * 0.035;
+  if (parts.torso) {
+    parts.torso.position.y = 1.08 + (zombieMode === 'run' ? Math.abs(stride) * 0.045 : 0);
+    parts.torso.rotation.x = -0.10 - attackLean;
+  }
+}
+
+function applyPlayerDamage(amount) {
+  if (playerInvulnerable > 0 || playerRespawnTimer > 0) return;
+  playerHealth = Math.max(0, playerHealth - amount);
+  playerInvulnerable = 0.72;
+  damageFlashTimer = 0.24;
+  damageFlash?.classList.add('active');
+  updateHealthHud();
+  setZombieStatus('¡EL ZOMBI TE GOLPEÓ!');
+  if (playerHealth <= 0) {
+    // Temporary test behavior: respawn in the central starting plaza.
+    playerRespawnTimer = 0.85;
+    playerRoot.position.set(0, 0, 0);
+    playerHealth = 100;
+    updateHealthHud();
+  }
+}
+
+function updatePlayerStatus(delta) {
+  playerInvulnerable = Math.max(0, playerInvulnerable - delta);
+  if (damageFlashTimer > 0) {
+    damageFlashTimer = Math.max(0, damageFlashTimer - delta);
+    if (damageFlashTimer === 0) damageFlash?.classList.remove('active');
+  }
+  if (playerRespawnTimer > 0) playerRespawnTimer = Math.max(0, playerRespawnTimer - delta);
+}
+
+function updateHealthHud() {
+  if (healthValue) healthValue.textContent = String(Math.round(playerHealth));
+  if (healthFill) healthFill.style.width = `${Math.max(0, playerHealth)}%`;
+}
+
+function setZombieStatus(text) {
+  if (enemyStateLabel && enemyStateLabel.textContent !== text) enemyStateLabel.textContent = text;
+}
+
+// Hook for the future weapon system: damageZombie(25) will trigger the FBX death clip.
+window.damageZombie = function damageZombie(amount = 25) {
+  if (!zombieRoot || zombieDead || !Number.isFinite(amount) || amount <= 0) return false;
+  zombieHealth = Math.max(0, zombieHealth - amount);
+  if (zombieHealth <= 0) {
+    zombieDead = true;
+    zombieAlertTimer = 0;
+    zombieAttackRemaining = 0;
+    setZombieAction('dying');
+    setZombieStatus('ZOMBI: ELIMINADO');
+  }
+  return true;
+};
 
 function prepareCharacterModel(object, targetHeight) {
   object.updateMatrixWorld(true);
@@ -818,17 +1284,17 @@ function worldToWallLocal(x, z, wall) {
   return { x: c * dx - s * dz, z: s * dx + c * dz };
 }
 
-function canOccupy(x, z) {
+function canOccupy(x, z, radius = PLAYER_RADIUS) {
   // Circle-vs-oriented-box collision. This also handles the curved plaza wall segments.
   for (const wall of wallColliders) {
     const local = worldToWallLocal(x, z, wall);
-    if (local.x + PLAYER_RADIUS < wall.minX || local.x - PLAYER_RADIUS > wall.maxX ||
-        local.z + PLAYER_RADIUS < wall.minZ || local.z - PLAYER_RADIUS > wall.maxZ) continue;
+    if (local.x + radius < wall.minX || local.x - radius > wall.maxX ||
+        local.z + radius < wall.minZ || local.z - radius > wall.maxZ) continue;
     const closestX = clamp(local.x, wall.minX, wall.maxX);
     const closestZ = clamp(local.z, wall.minZ, wall.maxZ);
     const dx = local.x - closestX;
     const dz = local.z - closestZ;
-    if (dx * dx + dz * dz < PLAYER_RADIUS * PLAYER_RADIUS) return false;
+    if (dx * dx + dz * dz < radius * radius) return false;
   }
   return true;
 }
@@ -986,8 +1452,6 @@ function drawMinimap() {
     const pz = playerRoot.position.z;
     const direction = lastMoveDirection;
     const facing = Math.atan2(direction.x, -direction.z);
-    const c = Math.cos(facing);
-    const sn = Math.sin(facing);
 
     // Keep the complete maze in view instead of cropping to a local player window.
     const bounds = mapWorldBounds;
@@ -1010,10 +1474,8 @@ function drawMinimap() {
     const toMap = (x, z) => {
       const dx = x - mapCenterX;
       const dz = z - mapCenterZ;
-      // Rotate the complete map around its centre so the player's facing stays up.
-      const rx = c * dx + sn * dz;
-      const rz = -sn * dx + c * dz;
-      return { x: cx + rx * scale, y: cy + rz * scale };
+      // North-up map: the maze itself never rotates. Only the player arrow turns.
+      return { x: cx + dx * scale, y: cy + dz * scale };
     };
     const playerPoint = toMap(px, pz);
 
@@ -1080,26 +1542,46 @@ function drawMinimap() {
       mapCtx.stroke();
     }
 
-    // A small GPS-style cone remains fixed at the centre, pointing up the map.
-    mapCtx.fillStyle = 'rgba(255,218,104,.22)';
+    // Temporary test marker: the zombie stays visible even in unexplored/dark cells.
+    if (zombieRoot) {
+      const zombiePoint = toMap(zombieRoot.position.x, zombieRoot.position.z);
+      mapCtx.save();
+      mapCtx.shadowColor = '#ff1e18';
+      mapCtx.shadowBlur = 9;
+      mapCtx.fillStyle = zombieDead ? '#8f7773' : '#ff3028';
+      mapCtx.beginPath();
+      mapCtx.arc(zombiePoint.x, zombiePoint.y, 4.8, 0, Math.PI * 2);
+      mapCtx.fill();
+      mapCtx.shadowBlur = 0;
+      mapCtx.strokeStyle = '#fff1e8';
+      mapCtx.lineWidth = 1.3;
+      mapCtx.stroke();
+      mapCtx.restore();
+    }
+
+    // The player direction rotates locally; the map remains north-up.
+    mapCtx.save();
+    mapCtx.translate(playerPoint.x, playerPoint.y);
+    mapCtx.rotate(facing);
+    mapCtx.fillStyle = 'rgba(255,218,104,.20)';
     mapCtx.beginPath();
-    mapCtx.moveTo(playerPoint.x, playerPoint.y);
-    mapCtx.lineTo(playerPoint.x - 14, playerPoint.y - 31);
-    mapCtx.arc(playerPoint.x, playerPoint.y, 34, -Math.PI / 2 - .43, -Math.PI / 2 + .43);
+    mapCtx.moveTo(0, 0);
+    mapCtx.lineTo(-12, -29);
+    mapCtx.arc(0, 0, 31, -Math.PI / 2 - .40, -Math.PI / 2 + .40);
     mapCtx.closePath();
     mapCtx.fill();
-
     mapCtx.fillStyle = '#ffe27d';
     mapCtx.strokeStyle = 'rgba(17,27,23,.95)';
     mapCtx.lineWidth = 1.6;
     mapCtx.beginPath();
-    mapCtx.moveTo(playerPoint.x, playerPoint.y - 7.5);
-    mapCtx.lineTo(playerPoint.x + 5.8, playerPoint.y + 5.5);
-    mapCtx.lineTo(playerPoint.x, playerPoint.y + 3.0);
-    mapCtx.lineTo(playerPoint.x - 5.8, playerPoint.y + 5.5);
+    mapCtx.moveTo(0, -7.5);
+    mapCtx.lineTo(5.8, 5.5);
+    mapCtx.lineTo(0, 3.0);
+    mapCtx.lineTo(-5.8, 5.5);
     mapCtx.closePath();
     mapCtx.fill();
     mapCtx.stroke();
+    mapCtx.restore();
   }
 
   mapCtx.restore();
@@ -1129,6 +1611,9 @@ function animate() {
   mapTimer += delta;
   if (playerMixer) playerMixer.update(delta);
   if (playerRoot) updatePlayer(delta);
+  if (zombieMixer) zombieMixer.update(delta);
+  updateZombie(delta);
+  updatePlayerStatus(delta);
   updateCamera(delta);
   if (mapTimer >= .18) { revealNearbyWorld(); drawMinimap(); mapTimer = 0; }
   renderer.render(scene, camera);
