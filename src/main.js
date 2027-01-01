@@ -9,11 +9,11 @@ const ZOMBIE_ASSETS = makeZombieAssetPaths(ASSET);
 const CELL = 9.6;
 const HALF = CELL / 2;
 const LEVELS = Object.freeze([
-  { id: 1, name: 'EL PRIMER RECORRIDO', subtitle: 'Aprende a sobrevivir', difficulty: 'FÁCIL', radius: 8.25, zombies: 2, patrol: 1.45, chase: 4.45, detect: 28, hearing: 9, attackDistance: 2.55, attackDamage: 12, attackCooldown: 1.45, seed: 1103 },
-  { id: 2, name: 'LA ZONA DE SOMBRAS', subtitle: 'Más caminos, más peligro', difficulty: 'NORMAL', radius: 10.25, zombies: 3, patrol: 1.65, chase: 5.2, detect: 35, hearing: 11, attackDistance: 2.7, attackDamage: 15, attackCooldown: 1.32, seed: 2207 },
-  { id: 3, name: 'EL GRAN LABERINTO', subtitle: 'El laberinto actual', difficulty: 'DIFÍCIL', radius: 12.25, zombies: 3, patrol: 1.9, chase: 6.0, detect: 43, hearing: 13, attackDistance: 2.85, attackDamage: 18, attackCooldown: 1.22, seed: 3301 },
-  { id: 4, name: 'TERRITORIO HOSTIL', subtitle: 'Un laberinto más extenso', difficulty: 'MUY DIFÍCIL', radius: 14.25, zombies: 4, patrol: 2.1, chase: 6.65, detect: 49, hearing: 15, attackDistance: 3.0, attackDamage: 21, attackCooldown: 1.08, seed: 4409 },
-  { id: 5, name: 'LA PESADILLA', subtitle: 'Sobrevive al desafío final', difficulty: 'EXTREMO', radius: 16.25, zombies: 5, patrol: 2.35, chase: 7.25, detect: 55, hearing: 17, attackDistance: 3.15, attackDamage: 24, attackCooldown: .98, seed: 5519 }
+  { id: 1, name: 'EL PRIMER RECORRIDO', subtitle: 'Aprende a sobrevivir', difficulty: 'FÁCIL', radius: 8.25, zombies: 2, tanks: 1, patrol: 1.45, chase: 4.45, detect: 28, hearing: 9, attackDistance: 2.55, attackDamage: 12, attackCooldown: 1.45, seed: 1103 },
+  { id: 2, name: 'LA ZONA DE SOMBRAS', subtitle: 'Más caminos, más peligro', difficulty: 'NORMAL', radius: 10.25, zombies: 3, tanks: 1, patrol: 1.65, chase: 5.2, detect: 35, hearing: 11, attackDistance: 2.7, attackDamage: 15, attackCooldown: 1.32, seed: 2207 },
+  { id: 3, name: 'EL GRAN LABERINTO', subtitle: 'El laberinto actual', difficulty: 'DIFÍCIL', radius: 12.25, zombies: 3, tanks: 1, patrol: 1.9, chase: 6.0, detect: 43, hearing: 13, attackDistance: 2.85, attackDamage: 18, attackCooldown: 1.22, seed: 3301 },
+  { id: 4, name: 'TERRITORIO HOSTIL', subtitle: 'Un laberinto más extenso', difficulty: 'MUY DIFÍCIL', radius: 14.25, zombies: 4, tanks: 2, patrol: 2.1, chase: 6.65, detect: 49, hearing: 15, attackDistance: 3.0, attackDamage: 21, attackCooldown: 1.08, seed: 4409 },
+  { id: 5, name: 'LA PESADILLA', subtitle: 'Sobrevive al desafío final', difficulty: 'EXTREMO', radius: 16.25, zombies: 5, tanks: 2, patrol: 2.35, chase: 7.25, detect: 55, hearing: 17, attackDistance: 3.15, attackDamage: 24, attackCooldown: .98, seed: 5519 }
 ]);
 const PROGRESSION_KEY = 'maze-runner-unlocked-level-v1';
 let currentLevel = 1;
@@ -33,6 +33,9 @@ const PLAYER_MODEL_HEIGHT = 2.30;
 const ZOMBIE_MODEL_HEIGHT = 2.34;
 let ZOMBIE_COUNT = activeLevelConfig.zombies;
 const ZOMBIE_MAX_HEALTH = 100;
+const TANK_MAX_HEALTH = 300; // El tanque necesita seis impactos normales de flecha.
+const TANK_MODEL_HEIGHT = 3.85;
+const TANK_FALLBACK_SCALE = 1.55;
 const ARROW_DAMAGE = 50; // Dos impactos normales para eliminar un zombi.
 let ZOMBIE_PATROL_SPEED = activeLevelConfig.patrol;
 let ZOMBIE_CHASE_SPEED = activeLevelConfig.chase;
@@ -98,6 +101,7 @@ let playerMoving = false;
 let worldCellMap = new Map();
 let zombies = [];
 let zombieModelTemplate = null;
+let tankModelTemplate = null;
 let zombieClips = {};
 let zombieUsesFbxModel = false;
 let bowWorld = null;
@@ -881,9 +885,10 @@ const ZOMBIE_NAV_DIRECTIONS = [
 ];
 
 async function loadZombies(loader, sharedRunningClip) {
-  loadingDetail.textContent = 'Preparando los tres zombis';
-  const [modelResult, idleClip, walkClip, attackClip, dyingClip] = await Promise.all([
+  loadingDetail.textContent = 'Preparando zombis y tanque';
+  const [modelResult, tankResult, idleClip, walkClip, attackClip, dyingClip] = await Promise.all([
     loader.loadAsync(ZOMBIE_ASSETS.model).then(value => ({ value })).catch(error => ({ error })),
+    loader.loadAsync(ZOMBIE_ASSETS.tankModel).then(value => ({ value })).catch(error => ({ error })),
     loadOptionalClip(loader, ZOMBIE_ASSETS.idle),
     loadOptionalClip(loader, ZOMBIE_ASSETS.walkTurnLeft),
     loadOptionalClip(loader, ZOMBIE_ASSETS.attack),
@@ -891,17 +896,28 @@ async function loadZombies(loader, sharedRunningClip) {
   ]);
 
   zombieModelTemplate = modelResult.value || null;
+  tankModelTemplate = tankResult.value || null;
   zombieUsesFbxModel = Boolean(zombieModelTemplate);
   zombieClips = { idle: idleClip, walk: walkClip, run: sharedRunningClip, attack: attackClip, dying: dyingClip };
   if (zombieModelTemplate) {
     prepareCharacterModel(zombieModelTemplate, ZOMBIE_MODEL_HEIGHT);
-    console.info('[Maze Runner] Modelo FBX del zombi listo para tres esqueletos independientes.');
+    console.info('[Maze Runner] Modelo FBX del zombi listo para esqueletos independientes.');
   } else {
-    console.warn('[Maze Runner] No se encontró Zombie_Model.fbx; se mostrarán tres zombis provisionales.', modelResult.error);
+    console.warn('[Maze Runner] No se encontró Zombie_Model.fbx; se mostrarán enemigos provisionales.', modelResult.error);
+  }
+  if (tankModelTemplate) {
+    prepareCharacterModel(tankModelTemplate, TANK_MODEL_HEIGHT);
+    console.info('[Maze Runner] FBX del tanque cargado desde', ZOMBIE_ASSETS.tankModel);
+  } else {
+    console.warn(`[Maze Runner] Falta ${ZOMBIE_ASSETS.tankModel}. Se usará temporalmente el modelo del zombi normal ampliado para mantener el tanque activo.`, tankResult.error);
   }
 
-  const spawns = findSeparatedZombieSpawns(ZOMBIE_COUNT);
-  for (let index = 0; index < ZOMBIE_COUNT; index++) {
+  const tankCount = Math.max(1, Number(activeLevelConfig.tanks) || 1);
+  const totalEnemies = ZOMBIE_COUNT + tankCount;
+  const spawns = findSeparatedZombieSpawns(totalEnemies);
+  for (let index = 0; index < totalEnemies; index++) {
+    const isTank = index >= ZOMBIE_COUNT;
+    const tankIndex = index - ZOMBIE_COUNT;
     const cell = spawns[index] || findFarthestMazeCell(index * 2, 0);
     const root = new THREE.Group();
     root.position.set(cell.x * CELL, 0, cell.z * CELL);
@@ -912,6 +928,7 @@ async function loadZombies(loader, sharedRunningClip) {
 
     const zombie = {
       id: index + 1,
+      isTank,
       root, visual,
       model: null,
       mixer: null,
@@ -919,14 +936,28 @@ async function loadZombies(loader, sharedRunningClip) {
       activeAction: null,
       actionName: '',
       fallbackParts: null,
-      health: ZOMBIE_MAX_HEALTH,
+      health: isTank ? TANK_MAX_HEALTH : ZOMBIE_MAX_HEALTH,
+      maxHealth: isTank ? TANK_MAX_HEALTH : ZOMBIE_MAX_HEALTH,
+      radius: isTank ? 1.48 : ZOMBIE_RADIUS,
+      patrolSpeed: ZOMBIE_PATROL_SPEED * (isTank ? 0.58 : 1),
+      chaseSpeed: ZOMBIE_CHASE_SPEED * (isTank ? 0.62 : 1),
+      detectDistance: ZOMBIE_DETECT_DISTANCE * (isTank ? 0.92 : 1),
+      hearingDistance: ZOMBIE_HEARING_DISTANCE * (isTank ? 1.25 : 1),
+      attackDistance: isTank ? Math.max(3.15, ZOMBIE_ATTACK_DISTANCE * 1.18) : ZOMBIE_ATTACK_DISTANCE,
+      attackDamage: isTank ? Math.round(ZOMBIE_ATTACK_DAMAGE * 1.65) : ZOMBIE_ATTACK_DAMAGE,
+      attackCooldownDuration: isTank ? Math.max(2.25, ZOMBIE_ATTACK_COOLDOWN * 1.8) : ZOMBIE_ATTACK_COOLDOWN,
+      attackDuration: isTank ? 1.58 : 0.92,
+      attackImpactFraction: isTank ? 0.44 : 0.42 / 0.92,
+      animationSpeeds: isTank ? { idle: 0.82, walk: 0.62, run: 0.68, attack: 0.68, dying: 0.78 } : { idle: 1, walk: 0.9, run: 1, attack: 1, dying: 0.9 },
+      barHeight: isTank ? TANK_MODEL_HEIGHT + 0.35 : ZOMBIE_MODEL_HEIGHT + 0.28,
       dead: false,
       mode: 'patrol',
       lastKnown: null,
       alertTimer: 0,
       repathTimer: 0,
       attackRemaining: 0,
-      attackCooldown: 0.4 + index * 0.24,
+      attackCooldown: isTank ? 1.1 + tankIndex * 0.45 : 0.4 + index * 0.24,
+      attackImpactTime: 0,
       attackImpactDone: false,
       patrolWaypoint: null,
       previousPatrolKey: null,
@@ -941,8 +972,10 @@ async function loadZombies(loader, sharedRunningClip) {
       torsoBone: null
     };
 
-    if (zombieModelTemplate) {
-      const model = cloneSkeleton(zombieModelTemplate);
+    const sourceModel = isTank ? (tankModelTemplate || zombieModelTemplate) : zombieModelTemplate;
+    if (sourceModel) {
+      const model = cloneSkeleton(sourceModel);
+      if (isTank && !tankModelTemplate) model.scale.multiplyScalar(TANK_FALLBACK_SCALE);
       visual.add(model);
       zombie.model = model;
       zombie.mixer = new THREE.AnimationMixer(model);
@@ -950,8 +983,15 @@ async function loadZombies(loader, sharedRunningClip) {
         if (clip) zombie.actions[name] = zombie.mixer.clipAction(clip);
       }
       zombie.torsoBone = findBone(model, /spine2|spine1|spine/i);
+      if (isTank) {
+        const sourceBones = collectBoneNames(zombieModelTemplate);
+        const tankBones = collectBoneNames(model);
+        const overlap = [...tankBones].filter(name => sourceBones.has(name)).length;
+        if (tankModelTemplate && overlap < 8) console.warn(`[Maze Runner] El esqueleto del tanque solo comparte ${overlap} nombres de huesos con el zombi base. Las animaciones compartidas podrían necesitar retargeting.`);
+      }
     } else {
       zombie.fallbackParts = createZombieTestPlaceholder(visual);
+      if (isTank) visual.scale.setScalar(TANK_FALLBACK_SCALE);
     }
 
     zombie.healthSprite = createZombieHealthBar(zombie);
@@ -1010,6 +1050,13 @@ async function loadOptionalClip(loader, path) {
   }
 }
 
+function collectBoneNames(object) {
+  const names = new Set();
+  if (!object) return names;
+  object.traverse(node => { if (node.isBone) names.add(node.name); });
+  return names;
+}
+
 function findBone(object, expression) {
   let found = null;
   object.traverse((node) => {
@@ -1055,7 +1102,7 @@ function createZombieHealthBar(zombie) {
   texture.colorSpace = THREE.SRGBColorSpace;
   const material = new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: true, depthWrite: false });
   const sprite = new THREE.Sprite(material);
-  sprite.position.set(0, ZOMBIE_MODEL_HEIGHT + 0.28, 0);
+  sprite.position.set(0, zombie.barHeight || ZOMBIE_MODEL_HEIGHT + 0.28, 0);
   sprite.scale.set(1.9, 0.48, 1);
   zombie.root.add(sprite);
   zombie.healthCanvas = canvas; zombie.healthContext = context; zombie.healthTexture = texture; zombie.healthSprite = sprite;
@@ -1072,10 +1119,10 @@ function drawZombieHealthBar(zombie) {
   roundedRect(ctx, 4, 5, w - 8, h - 10, 13); ctx.fill();
   ctx.fillStyle = 'rgba(255,255,255,.9)';
   ctx.font = 'bold 21px Arial'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-  ctx.fillText(`ZOMBI ${zombie.id}`, 17, 22);
+  ctx.fillText(zombie.isTank ? 'TANQUE' : `ZOMBI ${zombie.id}`, 17, 22);
   ctx.fillStyle = 'rgba(0,0,0,.65)';
   roundedRect(ctx, 15, 37, w - 30, 15, 6); ctx.fill();
-  const ratio = Math.max(0, zombie.health / ZOMBIE_MAX_HEALTH);
+  const ratio = Math.max(0, zombie.health / (zombie.maxHealth || ZOMBIE_MAX_HEALTH));
   ctx.fillStyle = ratio > .5 ? '#91d36b' : ratio > .25 ? '#e4b64f' : '#e45f4d';
   if (ratio > 0) { roundedRect(ctx, 15, 37, (w - 30) * ratio, 15, 6); ctx.fill(); }
   zombie.healthTexture.needsUpdate = true;
@@ -1097,10 +1144,10 @@ function setZombieAction(zombie, name) {
   next.enabled = true; next.paused = false; next.reset(); next.setEffectiveWeight(1);
   if (name === 'attack' || name === 'dying') {
     next.setLoop(THREE.LoopOnce, 1); next.clampWhenFinished = true;
-    next.timeScale = name === 'attack' ? 1.0 : 0.9;
+    next.timeScale = zombie.animationSpeeds?.[name] ?? (name === 'attack' ? 1.0 : 0.9);
   } else {
     next.setLoop(THREE.LoopRepeat, Infinity); next.clampWhenFinished = false;
-    next.timeScale = name === 'run' ? 1.0 : 0.9;
+    next.timeScale = zombie.animationSpeeds?.[name] ?? (name === 'run' ? 1.0 : 0.9);
   }
   next.fadeIn(0.13).play();
   if (zombie.activeAction && zombie.activeAction !== next) zombie.activeAction.fadeOut(0.13);
@@ -1146,14 +1193,16 @@ function updateZombies(delta) {
     const dx = playerRoot.position.x - zombie.root.position.x;
     const dz = playerRoot.position.z - zombie.root.position.z;
     const distance = Math.hypot(dx, dz);
-    const hasSight = distance <= ZOMBIE_DETECT_DISTANCE && hasClearSightBetween(
+    const hasSight = distance <= zombie.detectDistance && hasClearSightBetween(
       zombie.root.position.x, zombie.root.position.z, playerRoot.position.x, playerRoot.position.z
     );
     // Hearing also counts as detection: nearby zombies switch to a run, not a walk.
-    const sensedPlayer = hasSight || distance <= ZOMBIE_HEARING_DISTANCE;
+    const sensedPlayer = hasSight || distance <= zombie.hearingDistance;
     if (distance < nearestDistance) {
       nearestDistance = distance;
-      nearestStatus = hasSight ? 'ZOMBI: TE DETECTÓ' : distance <= ZOMBIE_HEARING_DISTANCE ? 'ZOMBI: TE SINTIÓ' : zombie.mode === 'patrol' ? 'ZOMBI: PATRULLANDO' : 'ZOMBI: BUSCANDO';
+      nearestStatus = zombie.isTank
+        ? (hasSight ? 'TANQUE: TE DETECTÓ' : distance <= zombie.hearingDistance ? 'TANQUE: TE SINTIÓ' : zombie.mode === 'patrol' ? 'TANQUE: PATRULLANDO' : 'TANQUE: BUSCANDO')
+        : (hasSight ? 'ZOMBI: TE DETECTÓ' : distance <= zombie.hearingDistance ? 'ZOMBI: TE SINTIÓ' : zombie.mode === 'patrol' ? 'ZOMBI: PATRULLANDO' : 'ZOMBI: BUSCANDO');
     }
     zombie.attackCooldown = Math.max(0, zombie.attackCooldown - delta);
 
@@ -1181,14 +1230,14 @@ function updateZombies(delta) {
     if (zombie.attackRemaining > 0) {
       const previous = zombie.attackRemaining;
       zombie.attackRemaining = Math.max(0, zombie.attackRemaining - delta);
-      if (!zombie.attackImpactDone && previous > 0.42 && zombie.attackRemaining <= 0.42) {
+      if (!zombie.attackImpactDone && previous > zombie.attackImpactTime && zombie.attackRemaining <= zombie.attackImpactTime) {
         const currentDistance = Math.hypot(
           playerRoot.position.x - zombie.root.position.x,
           playerRoot.position.z - zombie.root.position.z
         );
-        if (currentDistance <= ZOMBIE_ATTACK_DISTANCE + .35 && hasClearSightBetween(
+        if (currentDistance <= zombie.attackDistance + .5 && hasClearSightBetween(
           zombie.root.position.x, zombie.root.position.z, playerRoot.position.x, playerRoot.position.z
-        )) applyPlayerDamage(ZOMBIE_ATTACK_DAMAGE);
+        )) applyPlayerDamage(zombie.attackDamage);
         zombie.attackImpactDone = true;
       }
       if (zombie.attackRemaining <= 0) {
@@ -1218,12 +1267,13 @@ function updateZombies(delta) {
           const [nx, nz] = nextKey.split(',').map(Number);
           target = { x: nx * CELL, z: nz * CELL };
         }
-        const chaseSpeed = sensedPlayer ? ZOMBIE_CHASE_SPEED : ZOMBIE_CHASE_SPEED * .72;
+        const chaseSpeed = sensedPlayer ? zombie.chaseSpeed : zombie.chaseSpeed * .72;
         moveZombieToward(zombie, target.x, target.z, delta, chaseSpeed);
       }
-      if (distance <= ZOMBIE_ATTACK_DISTANCE && hasSight && zombie.attackCooldown <= 0) {
-        zombie.attackRemaining = 0.92;
-        zombie.attackCooldown = ZOMBIE_ATTACK_COOLDOWN;
+      if (distance <= zombie.attackDistance && hasSight && zombie.attackCooldown <= 0) {
+        zombie.attackRemaining = zombie.attackDuration;
+        zombie.attackImpactTime = zombie.attackDuration * zombie.attackImpactFraction;
+        zombie.attackCooldown = zombie.attackCooldownDuration;
         zombie.attackImpactDone = false;
         setZombieAction(zombie, 'attack');
       } else {
@@ -1241,7 +1291,7 @@ function updateZombies(delta) {
           zombie.patrolPause = 0.16 + Math.random() * .38;
         }
       }
-      if (zombie.patrolWaypoint) moveZombieToward(zombie, zombie.patrolWaypoint.x, zombie.patrolWaypoint.z, delta, ZOMBIE_PATROL_SPEED);
+      if (zombie.patrolWaypoint) moveZombieToward(zombie, zombie.patrolWaypoint.x, zombie.patrolWaypoint.z, delta, zombie.patrolSpeed);
       setZombieAction(zombie, 'walk');
       zombie.mode = 'patrol';
     }
@@ -1265,9 +1315,9 @@ function moveZombieToward(zombie, targetX, targetZ, delta, speed) {
   const stepZ = directionZ * travel / steps;
   for (let i = 0; i < steps; i++) {
     const nextX = zombie.root.position.x + stepX;
-    if (canOccupy(nextX, zombie.root.position.z, ZOMBIE_RADIUS)) zombie.root.position.x = nextX;
+    if (canOccupy(nextX, zombie.root.position.z, zombie.radius || ZOMBIE_RADIUS)) zombie.root.position.x = nextX;
     const nextZ = zombie.root.position.z + stepZ;
-    if (canOccupy(zombie.root.position.x, nextZ, ZOMBIE_RADIUS)) zombie.root.position.z = nextZ;
+    if (canOccupy(zombie.root.position.x, nextZ, zombie.radius || ZOMBIE_RADIUS)) zombie.root.position.z = nextZ;
   }
   return Math.hypot(targetX - zombie.root.position.x, targetZ - zombie.root.position.z);
 }
