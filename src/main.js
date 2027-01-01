@@ -8,26 +8,40 @@ const ASSET = import.meta.env.PROD ? './' : './assets/';
 const ZOMBIE_ASSETS = makeZombieAssetPaths(ASSET);
 const CELL = 9.6;
 const HALF = CELL / 2;
-const GRID_RADIUS = 12.25;
+const LEVELS = Object.freeze([
+  { id: 1, name: 'EL PRIMER RECORRIDO', subtitle: 'Aprende a sobrevivir', difficulty: 'FÁCIL', radius: 8.25, zombies: 2, patrol: 1.45, chase: 4.45, detect: 28, hearing: 9, attackDistance: 2.55, attackDamage: 12, attackCooldown: 1.45, seed: 1103 },
+  { id: 2, name: 'LA ZONA DE SOMBRAS', subtitle: 'Más caminos, más peligro', difficulty: 'NORMAL', radius: 10.25, zombies: 3, patrol: 1.65, chase: 5.2, detect: 35, hearing: 11, attackDistance: 2.7, attackDamage: 15, attackCooldown: 1.32, seed: 2207 },
+  { id: 3, name: 'EL GRAN LABERINTO', subtitle: 'El laberinto actual', difficulty: 'DIFÍCIL', radius: 12.25, zombies: 3, patrol: 1.9, chase: 6.0, detect: 43, hearing: 13, attackDistance: 2.85, attackDamage: 18, attackCooldown: 1.22, seed: 3301 },
+  { id: 4, name: 'TERRITORIO HOSTIL', subtitle: 'Un laberinto más extenso', difficulty: 'MUY DIFÍCIL', radius: 14.25, zombies: 4, patrol: 2.1, chase: 6.65, detect: 49, hearing: 15, attackDistance: 3.0, attackDamage: 21, attackCooldown: 1.08, seed: 4409 },
+  { id: 5, name: 'LA PESADILLA', subtitle: 'Sobrevive al desafío final', difficulty: 'EXTREMO', radius: 16.25, zombies: 5, patrol: 2.35, chase: 7.25, detect: 55, hearing: 17, attackDistance: 3.15, attackDamage: 24, attackCooldown: .98, seed: 5519 }
+]);
+const PROGRESSION_KEY = 'maze-runner-unlocked-level-v1';
+let currentLevel = 1;
+let activeLevelConfig = LEVELS[0];
+let levelFinished = false;
+let mazeRandomState = 0x12345678;
+let GRID_RADIUS = activeLevelConfig.radius;
 const WALL_HEIGHT = 9.2;
 const WALL_THICKNESS = 0.82;
 const PLAZA_HALF_SIZE = 21.8;
 const PLAZA_GATE_HALF_WIDTH = 4.85;
-const EXIT_CELL = { x: 0, z: -12 };
+let EXIT_CELL = { x: 0, z: -Math.floor(GRID_RADIUS) };
 const MAP_PADDING = 9;
 const PLAYER_RADIUS = 1.10;
 const PLAYER_SPEED = 6.35;
 const PLAYER_MODEL_HEIGHT = 2.30;
 const ZOMBIE_MODEL_HEIGHT = 2.34;
-const ZOMBIE_COUNT = 3;
+let ZOMBIE_COUNT = activeLevelConfig.zombies;
 const ZOMBIE_MAX_HEALTH = 100;
 const ARROW_DAMAGE = 50; // Dos impactos normales para eliminar un zombi.
-const ZOMBIE_PATROL_SPEED = 1.9;
-const ZOMBIE_CHASE_SPEED = 6.0;
+let ZOMBIE_PATROL_SPEED = activeLevelConfig.patrol;
+let ZOMBIE_CHASE_SPEED = activeLevelConfig.chase;
 const ZOMBIE_RADIUS = 0.96;
-const ZOMBIE_DETECT_DISTANCE = 43;
-const ZOMBIE_HEARING_DISTANCE = 13;
-const ZOMBIE_ATTACK_DISTANCE = 2.85;
+let ZOMBIE_DETECT_DISTANCE = activeLevelConfig.detect;
+let ZOMBIE_HEARING_DISTANCE = activeLevelConfig.hearing;
+let ZOMBIE_ATTACK_DISTANCE = activeLevelConfig.attackDistance;
+let ZOMBIE_ATTACK_DAMAGE = activeLevelConfig.attackDamage;
+let ZOMBIE_ATTACK_COOLDOWN = activeLevelConfig.attackCooldown;
 const BOW_PICKUP_DISTANCE = 2.65;
 const STARTING_ARROWS = 10;
 const ARROW_SPEED = 31;
@@ -59,6 +73,15 @@ const actionButton = document.getElementById('action-button');
 const ammoHud = document.getElementById('ammo-hud');
 const ammoValue = document.getElementById('ammo-value');
 const aimCrosshair = document.getElementById('aim-crosshair');
+const levelSelectPanel = document.getElementById('level-select');
+const levelCompletePanel = document.getElementById('level-complete');
+const levelCompleteTitle = document.getElementById('level-complete-title');
+const levelCompleteDetail = document.getElementById('level-complete-detail');
+const nextLevelButton = document.getElementById('next-level-button');
+const levelMenuButton = document.getElementById('level-menu-button');
+const levelEyebrow = document.getElementById('level-eyebrow');
+const levelTitle = document.getElementById('level-title');
+const levelSubtitle = document.getElementById('level-subtitle');
 
 let scene, camera, renderer, clock;
 let playerRoot, playerMixer, runningAction, idleAction, activeAction;
@@ -113,23 +136,140 @@ const exploredCells = new Set();
 const exploredWalls = new Set();
 const EXPLORE_RADIUS = CELL * 3.0;
 
-initScene();
-createWorld();
-setupControls();
-setupWeaponButton();
-loadCharacters().then(() => {
-  loadingPanel.classList.add('hidden');
-  loaded = true;
-  animate();
-}).catch((error) => {
-  console.error(error);
-  loadingPanel.classList.add('hidden');
-  errorMessage.textContent = `No se pudo abrir T-Pose.fbx, Running.fbx o Idle.fbx. ${error?.message || 'Comprueba los nombres y la carpeta assets.'}`;
-  errorPanel.classList.remove('hidden');
-  // Keep the environment view available even if a model fails to load.
-  loaded = true;
-  animate();
-});
+setupLevelSelection();
+const launchParams = new URLSearchParams(window.location.search);
+const launchLevel = Number(launchParams.get('level') || 1);
+if (launchParams.get('start') === '1' && Number.isInteger(launchLevel) && launchLevel >= 1 && launchLevel <= getHighestUnlockedLevel()) {
+  startGame(launchLevel);
+} else {
+  renderLevelSelection();
+  levelSelectPanel?.classList.remove('hidden');
+  loadingPanel?.classList.add('hidden');
+}
+
+function getHighestUnlockedLevel() {
+  try {
+    const saved = Number(localStorage.getItem(PROGRESSION_KEY) || 1);
+    return clamp(Number.isFinite(saved) ? Math.floor(saved) : 1, 1, LEVELS.length);
+  } catch (_) {
+    return 1;
+  }
+}
+
+function setHighestUnlockedLevel(level) {
+  try { localStorage.setItem(PROGRESSION_KEY, String(clamp(level, 1, LEVELS.length))); }
+  catch (error) { console.warn('[Maze Runner] No se pudo guardar el progreso en este dispositivo.', error); }
+}
+
+function setupLevelSelection() {
+  document.querySelectorAll('[data-level]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const level = Number(button.dataset.level);
+      if (level <= getHighestUnlockedLevel()) navigateToLevel(level);
+    });
+  });
+  nextLevelButton?.addEventListener('click', () => navigateToLevel(currentLevel + 1));
+  levelMenuButton?.addEventListener('click', navigateToLevelMenu);
+}
+
+function renderLevelSelection() {
+  const unlocked = getHighestUnlockedLevel();
+  document.querySelectorAll('[data-level]').forEach((button) => {
+    const id = Number(button.dataset.level);
+    const open = id <= unlocked;
+    button.disabled = !open;
+    button.classList.toggle('locked', !open);
+    const state = button.querySelector('.level-option-state');
+    if (state) state.textContent = open ? (id === unlocked ? 'DISPONIBLE' : 'SUPERADO') : 'BLOQUEADO';
+  });
+  const progress = document.getElementById('level-progress');
+  if (progress) progress.textContent = `Niveles disponibles: ${unlocked} de ${LEVELS.length}`;
+}
+
+function navigateToLevel(level) {
+  if (level < 1 || level > LEVELS.length || level > getHighestUnlockedLevel()) return;
+  const url = new URL(window.location.href);
+  url.searchParams.set('start', '1');
+  url.searchParams.set('level', String(level));
+  window.location.assign(url.toString());
+}
+
+function navigateToLevelMenu() {
+  const url = new URL(window.location.href);
+  url.searchParams.delete('start');
+  url.searchParams.delete('level');
+  window.location.assign(url.toString());
+}
+
+function applyLevelSettings(level) {
+  activeLevelConfig = LEVELS[level - 1];
+  currentLevel = activeLevelConfig.id;
+  GRID_RADIUS = activeLevelConfig.radius;
+  ZOMBIE_COUNT = activeLevelConfig.zombies;
+  ZOMBIE_PATROL_SPEED = activeLevelConfig.patrol;
+  ZOMBIE_CHASE_SPEED = activeLevelConfig.chase;
+  ZOMBIE_DETECT_DISTANCE = activeLevelConfig.detect;
+  ZOMBIE_HEARING_DISTANCE = activeLevelConfig.hearing;
+  ZOMBIE_ATTACK_DISTANCE = activeLevelConfig.attackDistance;
+  ZOMBIE_ATTACK_DAMAGE = activeLevelConfig.attackDamage;
+  ZOMBIE_ATTACK_COOLDOWN = activeLevelConfig.attackCooldown;
+  EXIT_CELL = { x: 0, z: -Math.floor(GRID_RADIUS) };
+  mazeRandomState = (activeLevelConfig.seed >>> 0) || 1;
+  if (levelEyebrow) levelEyebrow.textContent = `NIVEL ${String(currentLevel).padStart(2, '0')} · ${activeLevelConfig.difficulty}`;
+  if (levelTitle) levelTitle.textContent = activeLevelConfig.name;
+  if (levelSubtitle) levelSubtitle.textContent = activeLevelConfig.subtitle;
+  document.title = `Maze Runner — Nivel ${String(currentLevel).padStart(2, '0')}`;
+}
+
+function startGame(level) {
+  applyLevelSettings(level);
+  levelFinished = false;
+  levelSelectPanel?.classList.add('hidden');
+  levelCompletePanel?.classList.add('hidden');
+  errorPanel?.classList.add('hidden');
+  loadingPanel?.classList.remove('hidden');
+  initScene();
+  createWorld();
+  setupControls();
+  setupWeaponButton();
+  loadCharacters().then(() => {
+    loadingPanel.classList.add('hidden');
+    loaded = true;
+    animate();
+  }).catch((error) => {
+    console.error(error);
+    loadingPanel.classList.add('hidden');
+    errorMessage.textContent = `No se pudo abrir T-Pose.fbx, Running.fbx o Idle.fbx. ${error?.message || 'Comprueba los nombres y la carpeta assets.'}`;
+    errorPanel.classList.remove('hidden');
+    loaded = true;
+    animate();
+  });
+}
+
+function finishLevel() {
+  if (levelFinished) return;
+  levelFinished = true;
+  const nextLevel = currentLevel + 1;
+  if (nextLevel <= LEVELS.length) setHighestUnlockedLevel(Math.max(getHighestUnlockedLevel(), nextLevel));
+  if (currentLevel < LEVELS.length) {
+    levelCompleteTitle.textContent = `¡NIVEL ${String(currentLevel).padStart(2, '0')} SUPERADO!`;
+    levelCompleteDetail.textContent = `Has desbloqueado el nivel ${String(nextLevel).padStart(2, '0')}: ${LEVELS[nextLevel - 1].name}.`;
+    nextLevelButton.textContent = `JUGAR NIVEL ${String(nextLevel).padStart(2, '0')}`;
+    nextLevelButton.classList.remove('hidden');
+  } else {
+    levelCompleteTitle.textContent = '¡CAMPAÑA COMPLETADA!';
+    levelCompleteDetail.textContent = 'Has superado los cinco laberintos. Eres el superviviente final.';
+    nextLevelButton.classList.add('hidden');
+  }
+  levelCompletePanel?.classList.remove('hidden');
+}
+
+function mazeRandom() {
+  let t = mazeRandomState += 0x6D2B79F5;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
 
 function initScene() {
   scene = new THREE.Scene();
@@ -146,11 +286,11 @@ function initScene() {
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.08;
+  renderer.toneMappingExposure = 0.86;
   container.appendChild(renderer.domElement);
 
-  scene.add(new THREE.HemisphereLight(0xeaf7ff, 0x72815b, 2.05));
-  const sun = new THREE.DirectionalLight(0xfff3d8, 3.0);
+  scene.add(new THREE.HemisphereLight(0xeaf7ff, 0x72815b, 1.18));
+  const sun = new THREE.DirectionalLight(0xfff3d8, 1.75);
   sun.position.set(-75, 115, 55);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
@@ -260,9 +400,9 @@ function createWorld() {
   const wallGeoRotated = new THREE.BoxGeometry(WALL_THICKNESS, WALL_HEIGHT, CELL + .16);
   const batches = wallMaterials.map(() => ({ horizontal: [], vertical: [] }));
 
-  const addWall = (x, z, horizontal) => {
+  const addWall = (x, z, horizontal, isOuterBoundary = false) => {
     const pieces = clipWallToPlaza(x, z, horizontal);
-    const variant = wallMaterialVariant(x, z);
+    const variant = wallMaterialVariant(isOuterBoundary);
     for (const piece of pieces) {
       const length = piece.length;
       if (length < 0.18) continue;
@@ -284,11 +424,11 @@ function createWorld() {
   for (const cell of cells.values()) {
     const x = cell.x * CELL;
     const z = cell.z * CELL;
-    if (cell.walls.N) addWall(x, z - HALF, true);
-    if (cell.walls.E) addWall(x + HALF, z, false);
+    if (cell.walls.N) addWall(x, z - HALF, true, !cells.has(key(cell.x, cell.z - 1)));
+    if (cell.walls.E) addWall(x + HALF, z, false, !cells.has(key(cell.x + 1, cell.z)));
     // South and west are emitted only on the outside rim, avoiding duplicates.
-    if (!cells.has(key(cell.x, cell.z + 1)) && cell.walls.S) addWall(x, z + HALF, true);
-    if (!cells.has(key(cell.x - 1, cell.z)) && cell.walls.W) addWall(x - HALF, z, false);
+    if (!cells.has(key(cell.x, cell.z + 1)) && cell.walls.S) addWall(x, z + HALF, true, true);
+    if (!cells.has(key(cell.x - 1, cell.z)) && cell.walls.W) addWall(x - HALF, z, false, true);
   }
 
   // Instancing keeps the wall material variants efficient on Android.
@@ -317,7 +457,7 @@ function createWorld() {
 
   // The central starting area is a square courtyard. Its wall mesh and collision
   // boxes share the exact same four edges, including the two side entrances.
-  addSquarePlazaWall(wallMaterials[0]);
+  addSquarePlazaWall(wallMaterials[2]);
 
   const clearing = new THREE.Mesh(
     new THREE.PlaneGeometry(PLAZA_HALF_SIZE * 2, PLAZA_HALF_SIZE * 2),
@@ -361,13 +501,10 @@ function getWorldMapBounds(cells) {
   return { minX, maxX, minZ, maxZ };
 }
 
-function wallMaterialVariant(x, z) {
-  // Larger, stable regions avoid a noisy patchwork of individual wall blocks.
-  const sx = Math.floor((x + 240) / (CELL * 3));
-  const sz = Math.floor((z + 240) / (CELL * 3));
-  const value = Math.abs(Math.sin(sx * 127.1 + sz * 311.7) * 43758.5453) % 1;
-  if (value < 0.48) return 0;
-  return value < 0.75 ? 1 : 2;
+function wallMaterialVariant(isOuterBoundary) {
+  // Exact classification from the maze grid: only cells with no neighbour
+  // contribute white perimeter walls; all inner corridors stay dark stone.
+  return isOuterBoundary ? 0 : 1;
 }
 
 function clipWallToPlaza(x, z, horizontal) {
@@ -631,7 +768,7 @@ function addSquarePlazaWall(material) {
 
 function generateMazeCells() {
   const cells = new Map();
-  const limit = 12;
+  const limit = Math.ceil(GRID_RADIUS);
   for (let z = -limit; z <= limit; z++) {
     for (let x = -limit; x <= limit; x++) {
       if (Math.hypot(x, z) <= GRID_RADIUS) {
@@ -646,20 +783,33 @@ function generateMazeCells() {
     { dx: 0, dz: 1, wall: 'S', opposite: 'N' },
     { dx: -1, dz: 0, wall: 'W', opposite: 'E' }
   ];
-  const start = cells.get(key(0, 0));
-  const stack = [start];
-  start.visited = true;
-  while (stack.length) {
-    const current = stack[stack.length - 1];
-    const options = dirs.map(d => ({ d, next: cells.get(key(current.x + d.dx, current.z + d.dz)) }))
-      .filter(item => item.next && !item.next.visited);
-    if (!options.length) { stack.pop(); continue; }
-    const chosen = options[Math.floor(Math.random() * options.length)];
-    current.walls[chosen.d.wall] = false;
-    chosen.next.walls[chosen.d.opposite] = false;
-    chosen.next.visited = true;
-    stack.push(chosen.next);
+  const isInsidePlazaCell = (cell) =>
+    Math.max(Math.abs(cell.x * CELL), Math.abs(cell.z * CELL)) < PLAZA_HALF_SIZE - WALL_THICKNESS;
+
+  // The square courtyard is one open room, not a maze. Mark its cells visited
+  // first, then carve the surrounding labyrinth from a guaranteed east gate.
+  for (const cell of cells.values()) {
+    if (isInsidePlazaCell(cell)) cell.visited = true;
   }
+  const carveFrom = (root) => {
+    if (!root || root.visited) return;
+    const stack = [root];
+    root.visited = true;
+    while (stack.length) {
+      const current = stack[stack.length - 1];
+      const options = dirs.map(d => ({ d, next: cells.get(key(current.x + d.dx, current.z + d.dz)) }))
+        .filter(item => item.next && !item.next.visited && !isInsidePlazaCell(item.next));
+      if (!options.length) { stack.pop(); continue; }
+      const chosen = options[Math.floor(mazeRandom() * options.length)];
+      current.walls[chosen.d.wall] = false;
+      chosen.next.walls[chosen.d.opposite] = false;
+      chosen.next.visited = true;
+      stack.push(chosen.next);
+    }
+  };
+  carveFrom(cells.get(key(3, 0)));
+  // Defensive fallback for any disconnected outer island on an unusually small map.
+  for (const cell of cells.values()) if (!cell.visited) carveFrom(cell);
 
   // Two opposite entrances in the central ring remain the only ways out of the plaza.
   const eastGate = cells.get(key(2, 0));
@@ -1038,7 +1188,7 @@ function updateZombies(delta) {
         );
         if (currentDistance <= ZOMBIE_ATTACK_DISTANCE + .35 && hasClearSightBetween(
           zombie.root.position.x, zombie.root.position.z, playerRoot.position.x, playerRoot.position.z
-        )) applyPlayerDamage(18);
+        )) applyPlayerDamage(ZOMBIE_ATTACK_DAMAGE);
         zombie.attackImpactDone = true;
       }
       if (zombie.attackRemaining <= 0) {
@@ -1073,7 +1223,7 @@ function updateZombies(delta) {
       }
       if (distance <= ZOMBIE_ATTACK_DISTANCE && hasSight && zombie.attackCooldown <= 0) {
         zombie.attackRemaining = 0.92;
-        zombie.attackCooldown = 1.22;
+        zombie.attackCooldown = ZOMBIE_ATTACK_COOLDOWN;
         zombie.attackImpactDone = false;
         setZombieAction(zombie, 'attack');
       } else {
@@ -1218,70 +1368,146 @@ window.damageZombie = function damageZombie(amount = ARROW_DAMAGE, zombieNumber 
 };
 
 async function loadWeaponAssets(loader) {
-  loadingDetail.textContent = 'Cargando arco y flechas';
+  loadingDetail.textContent = 'Cargando arco, carcaj y flechas';
   const [bowResult, arrowResult, quiverResult, shootingResult] = await Promise.all([
     loader.loadAsync(BOW_ASSETS.bow).then(value => ({ value })).catch(error => ({ error })),
     loader.loadAsync(BOW_ASSETS.arrow).then(value => ({ value })).catch(error => ({ error })),
     loader.loadAsync(BOW_ASSETS.quiver).then(value => ({ value })).catch(error => ({ error })),
     loader.loadAsync(BOW_ASSETS.shooting).then(value => ({ value })).catch(error => ({ error }))
   ]);
-  if (!bowResult.value || !arrowResult.value || !shootingResult.value?.animations?.[0]) {
-    console.warn('[Maze Runner] Falta algún archivo del arco. Se conservará el juego y el botón no se activará hasta cargar los recursos.');
-  }
-  if (bowResult.value) { bowWorld = bowResult.value; normalizeProp(bowWorld, 1.18); }
-  if (arrowResult.value) { arrowTemplate = arrowResult.value; arrowLocalForward = detectLongestModelAxis(arrowTemplate); normalizeProp(arrowTemplate, .92); }
-  if (quiverResult.value) { quiverObject = quiverResult.value; normalizeProp(quiverObject, .82); }
+
+  const bowTemplate = bowResult.value || createFallbackBow();
+  arrowTemplate = arrowResult.value || createFallbackArrow();
+  const quiverTemplate = quiverResult.value || createFallbackQuiver();
+  arrowLocalForward = detectLongestModelAxis(arrowTemplate);
+  normalizeProp(bowTemplate, 1.72);
+  normalizeProp(arrowTemplate, 1.38);
+  normalizeProp(quiverTemplate, 1.12);
+  preparePropMaterials(bowTemplate);
+  preparePropMaterials(arrowTemplate);
+  preparePropMaterials(quiverTemplate);
+
   shootingClip = makeInPlaceClip(shootingResult.value?.animations?.[0] || null);
   shootingAction = shootingClip ? playerMixer.clipAction(shootingClip) : null;
+  if (!bowResult.value) console.warn('[Maze Runner] No se encontró luk.fbx; se usará un arco provisional visible.', bowResult.error);
+  if (!arrowResult.value) console.warn('[Maze Runner] No se encontró strzala.fbx; se usará una flecha provisional visible.', arrowResult.error);
+  if (!quiverResult.value) console.warn('[Maze Runner] No se encontró kolczan.fbx; se usará un carcaj provisional visible.', quiverResult.error);
+  if (!shootingAction) console.warn('[Maze Runner] No se pudo cargar Shooting Arrow.fbx; el ataque mantiene la animación de Swat si está disponible.');
 
-  const bowPosition = new THREE.Vector3(3.25, 0.04, -1.65);
-  if (bowWorld) {
-    bowWorld.position.copy(bowPosition);
-    bowWorld.rotation.set(0, Math.PI * .5, 0);
-    scene.add(bowWorld);
-  } else {
-    const bowPlaceholder = new THREE.Group();
-    const arc = new THREE.Mesh(new THREE.TorusGeometry(.52, .045, 8, 36, Math.PI * 1.35), new THREE.MeshStandardMaterial({ color: 0x9a6536, roughness: .72 }));
-    arc.rotation.z = -Math.PI * .5; bowPlaceholder.add(arc); bowPlaceholder.position.copy(bowPosition); scene.add(bowPlaceholder); bowWorld = bowPlaceholder;
+  // One clearly visible pickup bundle on the floor: bow, quiver and three arrows.
+  const bowPosition = new THREE.Vector3(3.25, 0.035, -1.65);
+  bowWorld = new THREE.Group();
+  const floorBow = bowTemplate.clone(true);
+  floorBow.position.set(-.18, .16, -.10);
+  floorBow.rotation.set(Math.PI / 2, 0, Math.PI / 2);
+  bowWorld.add(floorBow);
+
+  const floorQuiver = quiverTemplate.clone(true);
+  floorQuiver.position.set(.50, .25, .20);
+  floorQuiver.rotation.set(Math.PI / 2, 0, -.22);
+  bowWorld.add(floorQuiver);
+
+  for (let i = 0; i < 3; i++) {
+    const floorArrow = arrowTemplate.clone(true);
+    floorArrow.position.set(.22 + i * .10, .12 + i * .035, -.55 + i * .20);
+    floorArrow.quaternion.setFromUnitVectors(arrowLocalForward, new THREE.Vector3(1, 0, 0));
+    bowWorld.add(floorArrow);
   }
+  bowWorld.position.copy(bowPosition);
+  scene.add(bowWorld);
+
   bowPickupMarker = new THREE.Mesh(
-    new THREE.RingGeometry(.72, .93, 32),
-    new THREE.MeshBasicMaterial({ color: 0xe7cc75, transparent: true, opacity: .9, side: THREE.DoubleSide })
+    new THREE.RingGeometry(1.05, 1.32, 40),
+    new THREE.MeshBasicMaterial({ color: 0xe7cc75, transparent: true, opacity: .82, side: THREE.DoubleSide })
   );
   bowPickupMarker.rotation.x = -Math.PI / 2;
   bowPickupMarker.position.set(bowPosition.x, .055, bowPosition.z);
   scene.add(bowPickupMarker);
 
   const character = playerVisual?.children?.[0];
-  // La mano izquierda sostiene el arco; la derecha retira y tensa la flecha.
+  // Keep equipment attached to the animated bones, compensating for the FBX
+  // model's own scale so props remain human-sized in world units.
   bowHandBone = character ? findBone(character, /left.?hand$/i) : null;
   arrowHandBone = character ? findBone(character, /right.?hand$/i) : null;
   const handParent = bowHandBone || playerVisual;
-  if (bowWorld) {
-    bowHandObject = bowWorld.clone(true);
-    bowHandObject.position.set(.02, .015, .02);
-    bowHandObject.rotation.set(Math.PI / 2, 0, Math.PI / 2);
-    handParent.add(bowHandObject);
-    bowHandObject.visible = false;
-  }
-  if (arrowTemplate) {
-    const arrowParent = arrowHandBone || playerVisual;
-    heldArrowObject = arrowTemplate.clone(true);
-    heldArrowObject.position.set(.02, .01, .04);
-    heldArrowObject.quaternion.setFromUnitVectors(arrowLocalForward, new THREE.Vector3(0, 0, 1));
-    arrowParent.add(heldArrowObject);
-    heldArrowObject.visible = false;
-  }
-  if (quiverObject) {
-    const backBone = character ? findBone(character, /spine2?$|spine1$/i) : null;
-    const backParent = backBone || playerVisual;
-    quiverObject.position.set(.17, .02, -.20);
-    quiverObject.rotation.set(0, Math.PI, 0);
-    backParent.add(quiverObject);
-    quiverObject.visible = false;
-  }
-  if (arrowTemplate) arrowTemplate.visible = false;
+  bowHandObject = attachWorldSizedProp(bowTemplate, handParent,
+    new THREE.Vector3(.02, .02, .02), new THREE.Euler(Math.PI / 2, 0, Math.PI / 2));
+
+  const arrowParent = arrowHandBone || playerVisual;
+  heldArrowObject = attachWorldSizedProp(arrowTemplate, arrowParent,
+    new THREE.Vector3(.02, .01, .04), null);
+  heldArrowObject.quaternion.setFromUnitVectors(arrowLocalForward, new THREE.Vector3(0, 0, 1));
+  heldArrowObject.visible = false;
+
+  const backBone = character ? findBone(character, /spine2?$|spine1$/i) : null;
+  const backParent = backBone || playerVisual;
+  quiverObject = attachWorldSizedProp(quiverTemplate, backParent,
+    new THREE.Vector3(.17, .02, -.20), new THREE.Euler(0, Math.PI, 0));
+  quiverObject.visible = false;
+
+  bowHandObject.visible = false;
   updateWeaponHud();
+}
+
+function preparePropMaterials(object) {
+  object.traverse((node) => {
+    if (!node.isMesh) return;
+    node.castShadow = true;
+    node.receiveShadow = true;
+    const setMaterial = (material) => {
+      const copy = material.clone();
+      if ('roughness' in copy) copy.roughness = Math.max(.55, copy.roughness ?? .8);
+      if ('metalness' in copy) copy.metalness = Math.min(.12, copy.metalness ?? 0);
+      if ('emissiveIntensity' in copy) copy.emissiveIntensity = Math.min(copy.emissiveIntensity || 0, .12);
+      return copy;
+    };
+    node.material = Array.isArray(node.material) ? node.material.map(setMaterial) : setMaterial(node.material);
+  });
+}
+
+function attachWorldSizedProp(template, parent, worldPosition, rotation) {
+  const prop = template.clone(true);
+  const parentScale = parent.getWorldScale(new THREE.Vector3());
+  const safeScale = new THREE.Vector3(
+    1 / Math.max(Math.abs(parentScale.x), .00001),
+    1 / Math.max(Math.abs(parentScale.y), .00001),
+    1 / Math.max(Math.abs(parentScale.z), .00001)
+  );
+  prop.scale.multiply(safeScale);
+  prop.position.set(
+    worldPosition.x * safeScale.x,
+    worldPosition.y * safeScale.y,
+    worldPosition.z * safeScale.z
+  );
+  if (rotation) prop.rotation.copy(rotation);
+  parent.add(prop);
+  return prop;
+}
+
+function createFallbackBow() {
+  const group = new THREE.Group();
+  const bow = new THREE.Mesh(new THREE.TorusGeometry(.58, .045, 10, 48, Math.PI * 1.45), new THREE.MeshStandardMaterial({ color: 0x8a5428, roughness: .8 }));
+  bow.rotation.z = -Math.PI * .5;
+  group.add(bow);
+  const string = new THREE.Mesh(new THREE.CylinderGeometry(.009, .009, 1.05, 6), new THREE.MeshStandardMaterial({ color: 0xd9d0b6, roughness: .8 }));
+  string.position.x = .34; group.add(string);
+  return group;
+}
+
+function createFallbackArrow() {
+  const group = new THREE.Group();
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(.018, .018, 1.25, 7), new THREE.MeshStandardMaterial({ color: 0x9a6a39, roughness: .8 }));
+  shaft.rotation.z = Math.PI / 2; group.add(shaft);
+  const head = new THREE.Mesh(new THREE.ConeGeometry(.07, .20, 6), new THREE.MeshStandardMaterial({ color: 0xb9bcc0, metalness: .22, roughness: .5 }));
+  head.rotation.z = -Math.PI / 2; head.position.x = .72; group.add(head);
+  return group;
+}
+
+function createFallbackQuiver() {
+  const group = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(.20, .28, .86, 10), new THREE.MeshStandardMaterial({ color: 0x4b3022, roughness: .9 }));
+  group.add(body);
+  return group;
 }
 
 function detectLongestModelAxis(object) {
@@ -1302,10 +1528,16 @@ function detectLongestModelAxis(object) {
 
 function normalizeProp(object, maxDimension) {
   object.updateMatrixWorld(true);
-  const bounds = new THREE.Box3().setFromObject(object);
-  const size = new THREE.Vector3(); bounds.getSize(size);
-  const max = Math.max(size.x, size.y, size.z, .001);
-  object.scale.multiplyScalar(maxDimension / max);
+  const initialBounds = new THREE.Box3().setFromObject(object);
+  const size = new THREE.Vector3(); initialBounds.getSize(size);
+  const largestDimension = Math.max(size.x, size.y, size.z, .001);
+  object.scale.multiplyScalar(maxDimension / largestDimension);
+  object.updateMatrixWorld(true);
+  // FBX pivots are not always at the model center. Recenter each prop so the
+  // ground pickup and the hand attachment use the same predictable origin.
+  const centeredBounds = new THREE.Box3().setFromObject(object);
+  const center = centeredBounds.getCenter(new THREE.Vector3());
+  object.position.sub(center);
   object.updateMatrixWorld(true);
 }
 
@@ -1654,7 +1886,7 @@ function updateJoystick(event) {
 }
 
 function updatePlayer(delta) {
-  if (!playerRoot) return;
+  if (!playerRoot || levelFinished) return;
   if (shootingInProgress) { playerMoving = false; return; }
   const kb = window.getKeyboardInput?.() || { x: 0, y: 0 };
   let ix = joystickVector.x;
@@ -1687,6 +1919,14 @@ function updatePlayer(delta) {
   } else {
     switchAction(idleAction || runningAction);
   }
+  checkLevelExit();
+}
+
+function checkLevelExit() {
+  if (!playerRoot || !mazeExit || levelFinished) return;
+  const exitEdgeZ = mazeExit.z * CELL - HALF;
+  const insideGateWidth = Math.abs(playerRoot.position.x - mazeExit.x * CELL) <= 3.15;
+  if (insideGateWidth && playerRoot.position.z <= exitEdgeZ - 1.35) finishLevel();
 }
 
 function worldToWallLocal(x, z, wall) {
@@ -1805,12 +2045,18 @@ function revealNearbyWorld() {
 function updateCamera(delta) {
   if (!playerRoot) return;
 
-  // A closer over-the-shoulder view, with a slightly elevated look angle.
-  const target = new THREE.Vector3(
+  // The camera stays behind Swat, but its aim point is projected far ahead.
+  // This moves the effective aiming point off the character instead of aiming
+  // into Swat's own chest as the previous player-centered lookAt did.
+  const cameraAnchor = new THREE.Vector3(
     playerRoot.position.x,
     playerRoot.position.y + 1.42,
     playerRoot.position.z
   );
+  const forward = new THREE.Vector3(-Math.sin(cameraYaw), 0, -Math.cos(cameraYaw));
+  const aimTarget = cameraAnchor.clone().addScaledVector(forward, 24);
+  aimTarget.y += (0.22 - cameraPitch) * 10.5;
+
   const desiredDistance = 4.7;
   const cameraHeight = 2.18 + cameraPitch * 2.0;
   const desiredPosition = playerRoot.position.clone().add(
@@ -1821,18 +2067,14 @@ function updateCamera(delta) {
     )
   );
 
-  const offset = desiredPosition.clone().sub(target);
+  const offset = desiredPosition.clone().sub(cameraAnchor);
   const horizontalLength = Math.hypot(offset.x, offset.z);
   const dirX = offset.x / Math.max(0.001, horizontalLength);
   const dirZ = offset.z / Math.max(0.001, horizontalLength);
   let safeHorizontalDistance = horizontalLength;
-
-  // Keep the camera on the player's side of any wall between the player and
-  // the desired camera position. The broad-phase list is already available
-  // from the same wall geometry used by player collision.
   for (const wall of wallColliders) {
     const hitDistance = rayBoxDistance2D(
-      target.x, target.z, dirX, dirZ, wall, safeHorizontalDistance
+      cameraAnchor.x, cameraAnchor.z, dirX, dirZ, wall, safeHorizontalDistance
     );
     if (hitDistance !== null && hitDistance < safeHorizontalDistance) {
       safeHorizontalDistance = Math.max(0.42, hitDistance - 0.38);
@@ -1840,13 +2082,10 @@ function updateCamera(delta) {
   }
 
   const fraction = safeHorizontalDistance / Math.max(0.001, horizontalLength);
-  const safePosition = target.clone().add(offset.multiplyScalar(fraction));
-
-  // Move the camera inward promptly when a wall blocks its view; ease it back
-  // out when the corridor opens again.
+  const safePosition = cameraAnchor.clone().add(offset.multiplyScalar(fraction));
   const easing = 1 - Math.exp(-(safeHorizontalDistance < horizontalLength ? 20 : 9) * delta);
   camera.position.lerp(safePosition, easing);
-  camera.lookAt(target.x, target.y, target.z);
+  camera.lookAt(aimTarget.x, aimTarget.y, aimTarget.z);
 }
 
 function drawMinimap() {
@@ -2025,12 +2264,14 @@ function animate() {
   const delta = Math.min(clock.getDelta(), .05);
   elapsed += delta;
   mapTimer += delta;
-  if (playerMixer) playerMixer.update(delta);
-  if (playerRoot) updatePlayer(delta);
-  for (const zombie of zombies) zombie.mixer?.update(delta);
-  updateZombies(delta);
-  updateWeapon(delta);
-  updatePlayerStatus(delta);
+  if (!levelFinished) {
+    if (playerMixer) playerMixer.update(delta);
+    if (playerRoot) updatePlayer(delta);
+    for (const zombie of zombies) zombie.mixer?.update(delta);
+    updateZombies(delta);
+    updateWeapon(delta);
+    updatePlayerStatus(delta);
+  }
   updateCamera(delta);
   if (mapTimer >= .18) { revealNearbyWorld(); drawMinimap(); mapTimer = 0; }
   renderer.render(scene, camera);
