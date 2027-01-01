@@ -14,9 +14,9 @@
 
     <header class="top-hud">
       <div class="level-card">
-        <span class="eyebrow">PRIMER NIVEL</span>
-        <strong>EL GRAN LABERINTO</strong>
-        <span class="subline">Explora · Encuentra la salida</span>
+        <span class="eyebrow" id="level-eyebrow">NIVEL 01 · FÁCIL</span>
+        <strong id="level-title">EL PRIMER RECORRIDO</strong>
+        <span class="subline" id="level-subtitle">Aprende a sobrevivir</span>
       </div>
       <div class="map-card">
         <canvas id="minimap" width="180" height="180" aria-label="Minimapa"></canvas>
@@ -31,8 +31,39 @@
     </div>
     <div id="damage-flash" class="damage-flash" aria-hidden="true"></div>
     <div id="ammo-hud" class="ammo-hud hidden"><span>FLECHAS</span><strong id="ammo-value">10</strong></div>
-    <div id="aim-crosshair" class="aim-crosshair hidden" aria-hidden="true">+</div>
+    <div id="aim-crosshair" class="aim-crosshair hidden" aria-hidden="true">
+      <span class="reticle-ring"></span><span class="reticle-center"></span>
+      <i class="reticle-tick top"></i><i class="reticle-tick right"></i>
+      <i class="reticle-tick bottom"></i><i class="reticle-tick left"></i>
+    </div>
     <button id="action-button" class="action-button" type="button" disabled>ATACAR</button>
+
+
+    <section id="level-select" class="screen-overlay hidden" aria-label="Selección de niveles">
+      <div class="screen-panel level-select-panel">
+        <div class="screen-eyebrow">MAZE RUNNER</div>
+        <h1>ELIGE TU NIVEL</h1>
+        <p>Supera cada laberinto para desbloquear el siguiente.</p>
+        <div class="level-options">
+          <button class="level-option" type="button" data-level="1"><span class="level-option-number">01</span><span class="level-option-copy"><strong>EL PRIMER RECORRIDO</strong><small>Pequeño · 2 zombis</small></span><span class="level-option-state">DISPONIBLE</span></button>
+          <button class="level-option" type="button" data-level="2"><span class="level-option-number">02</span><span class="level-option-copy"><strong>LA ZONA DE SOMBRAS</strong><small>Medio · 3 zombis</small></span><span class="level-option-state">BLOQUEADO</span></button>
+          <button class="level-option" type="button" data-level="3"><span class="level-option-number">03</span><span class="level-option-copy"><strong>EL GRAN LABERINTO</strong><small>El mapa actual · 3 zombis</small></span><span class="level-option-state">BLOQUEADO</span></button>
+          <button class="level-option" type="button" data-level="4"><span class="level-option-number">04</span><span class="level-option-copy"><strong>TERRITORIO HOSTIL</strong><small>Grande · 4 zombis</small></span><span class="level-option-state">BLOQUEADO</span></button>
+          <button class="level-option" type="button" data-level="5"><span class="level-option-number">05</span><span class="level-option-copy"><strong>LA PESADILLA</strong><small>Enorme · 5 zombis</small></span><span class="level-option-state">BLOQUEADO</span></button>
+        </div>
+        <div id="level-progress" class="level-progress">Niveles disponibles: 1 de 5</div>
+      </div>
+    </section>
+
+    <section id="level-complete" class="screen-overlay hidden" aria-label="Nivel completado">
+      <div class="screen-panel result-panel">
+        <div class="screen-eyebrow">SALIDA ALCANZADA</div>
+        <h1 id="level-complete-title">¡NIVEL SUPERADO!</h1>
+        <p id="level-complete-detail">Has desbloqueado el siguiente nivel.</p>
+        <button id="next-level-button" class="screen-primary-button" type="button">SIGUIENTE NIVEL</button>
+        <button id="level-menu-button" class="screen-secondary-button" type="button">VOLVER AL MENÚ</button>
+      </div>
+    </section>
 
     <div id="loading" class="loading-panel">
       <div class="loader-ring"></div>
